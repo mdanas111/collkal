@@ -1,6 +1,6 @@
-# VectorSwift
+# Collkal
 
-Swift library for in-process vector storage and nearest-neighbor search.
+Collkal library for in-process vector storage and nearest-neighbor search.
 
 Collections hold dense vectors with optional metadata. Search returns the closest
 points under a chosen distance metric. The library is designed for embedding use
