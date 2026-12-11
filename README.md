@@ -43,9 +43,9 @@ Checks are **separate**. Do not use a bare `swift build` (that also builds the e
 
 | Script | What |
 | --- | --- |
-| `./scripts/test.sh` | **Unit tests only** (`VectorSwiftTests`). **Required before every commit.** |
-| `./scripts/build.sh` | Library target `VectorSwift` only (debug). `--release` adds a release build. Does **not** build the example. |
-| `./scripts/example.sh` | Sample executable `VectorSwiftExample` only. |
+| `./scripts/test.sh` | **Unit tests only** (`CollkalTests`). **Required before every commit.** |
+| `./scripts/build.sh` | Library target `Collkal` only (debug). `--release` adds a release build. Does **not** build the example. |
+| `./scripts/example.sh` | Sample executable `Collkal` only. |
 | `./scripts/check.sh` | Local convenience: build `--release`, then tests, then example (same three scripts, in order). |
 
 ```bash
@@ -63,7 +63,7 @@ Pull requests and pushes to `main` run [`.github/workflows/ci.yml`](.github/work
 | Build (macOS) | `macos-15` + Xcode | `./scripts/build.sh --release` |
 | Build (Linux) | `ubuntu-latest` + Swift 5.10 | `./scripts/build.sh --release` (system `libz`) |
 | Test (Linux CPU) | `ubuntu-latest` + Swift 5.10 | `./scripts/test.sh` |
-| Test (macOS / MLX) | `macos-15` + Xcode | `./scripts/test.sh` (+ MLX target when `VectorSwiftComputeMLX` exists) |
+| Test (macOS / MLX) | `macos-15` + Xcode | `./scripts/test.sh` (+ MLX target when `CollkalComputeMLX` exists) |
 | Example (macOS / Linux) | same runners | `./scripts/example.sh` |
 | **macOS (build + test)** | aggregator | Green if all macOS jobs succeeded |
 | **Linux (build + test)** | aggregator | Green if all Linux jobs succeeded |
@@ -87,7 +87,7 @@ Check names appear in the picker after this workflow has run once.
 Run the sample program:
 
 ```bash
-swift run VectorSwiftExample
+swift run CollkalExample
 ```
 
 Source: [`Examples/QuickStart`](Examples/QuickStart).
@@ -98,11 +98,11 @@ points** (via WAL) survive.
 
 ```swift
 import Foundation
-import VectorSwift
+import Collkal
 
 // {root} — directory that will hold DB_META.json, CATALOG.json, collections/
 let root = FileManager.default.temporaryDirectory
-    .appendingPathComponent("VectorSwift-Example-DB", isDirectory: true)
+    .appendingPathComponent("Collkal-Example-DB", isDirectory: true)
 
 let db = try await Database.open(path: root)
 
