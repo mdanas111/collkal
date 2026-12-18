@@ -12,7 +12,7 @@ vs_cd_root() {
 vs_setup_macos_developer_dir() {
   if [[ "$(uname -s)" == "Darwin" ]]; then
     if [[ -d /Applications/Xcode.app/Contents/Developer ]]; then
-      export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
+      export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}" 
     fi
   fi
 }
