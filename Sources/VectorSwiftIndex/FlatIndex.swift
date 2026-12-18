@@ -6,7 +6,7 @@ import VectorSwiftCompute
 /// `row` is an index into the database matrix passed to ``FlatIndex/search``.
 /// Mapping rows to public point IDs is the caller's responsibility (e.g. a
 /// parallel `ids` array built when packing live points).
-public struct FlatIndexHit: Sendable, Equatable {
+public struct FlatIndexHit: Sendable, Equatable { 
     public var row: UInt32
     /// Distance under the requested metric; **smaller means closer**.
     public var distance: Float
