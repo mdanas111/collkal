@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <set>
@@ -445,12 +446,17 @@ public:
             payloads.push_back(entry.payload);
         }
 
-        // Write VECTORS.bin with 4-byte IEEE CRC-32 trailer
+        // Write VECTORS.bin (Float32LE) with 4-byte IEEE CRC-32 trailer
         const std::size_t raw_bytes = flat_vectors.size() * sizeof(float);
         std::vector<uint8_t> buf(raw_bytes + 4, 0);
-        if (raw_bytes > 0) {
-            const auto* src = reinterpret_cast<const uint8_t*>(flat_vectors.data());
-            std::copy_n(src, raw_bytes, buf.begin());
+        for (std::size_t i = 0; i < flat_vectors.size(); ++i) {
+            uint32_t bits = 0;
+            std::memcpy(&bits, &flat_vectors[i], sizeof(uint32_t));
+            const std::size_t off = i * 4;
+            buf[off + 0] = static_cast<uint8_t>(bits & 0xFF);
+            buf[off + 1] = static_cast<uint8_t>((bits >> 8) & 0xFF);
+            buf[off + 2] = static_cast<uint8_t>((bits >> 16) & 0xFF);
+            buf[off + 3] = static_cast<uint8_t>((bits >> 24) & 0xFF);
         }
         uint32_t vec_crc = crc32_bytes(buf.data(), raw_bytes);
         buf[raw_bytes + 0] = static_cast<uint8_t>(vec_crc & 0xFF);
@@ -645,7 +651,9 @@ private:
             SealedSegment seg;
             seg.id = seg_id;
             seg.vectors.resize(row_count * config_.dimension);
-            if (data_bytes > 0) std::memcpy(seg.vectors.data(), buf.data(), data_bytes);
+            if (data_bytes > 0) {
+                std::copy_n(buf.data(), data_bytes, reinterpret_cast<uint8_t*>(seg.vectors.data()));
+            }
 
             std::istringstream ids_ss(detail::read_text(seg_dir / "IDS.bin"));
             std::string line;

@@ -1,12 +1,24 @@
 #include <collkal/collkal.hpp>
-#include <cassert>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <string>
+
+namespace {
+void require(bool condition, const std::string& message, int line) {
+    if (!condition) {
+        std::cerr << "Test failure at line " << line << ": " << message << "\n";
+        std::exit(1);
+    }
+}
+}  // namespace
+
+#define REQUIRE(cond) require((cond), #cond, __LINE__)
 
 int main() {
     // 1. IEEE CRC-32 check vector "123456789" -> 0xCBF43926
-    assert(collkal::crc32_string("123456789") == 0xCBF43926u);
+    REQUIRE(collkal::crc32_string("123456789") == 0xCBF43926u);
 
     auto root = std::filesystem::temp_directory_path() / "Collkal-Cpp-Tests";
     std::filesystem::remove_all(root);
@@ -20,10 +32,10 @@ int main() {
             {"b", {0.0f, 1.0f, 0.0f}, {{"title", "Beta"}}},
         });
         auto hits = coll->search({{1.0f, 0.0f, 0.0f}, 2, true, false});
-        assert(hits.size() == 2);
-        assert(hits[0].id == "a");
-        assert(std::fabs(hits[0].distance) < 1e-5f);
-        assert(coll->seal());
+        REQUIRE(hits.size() == 2);
+        REQUIRE(hits[0].id == "a");
+        REQUIRE(std::fabs(hits[0].distance) < 1e-5f);
+        REQUIRE(coll->seal());
         db->close();
     }
 
@@ -31,9 +43,9 @@ int main() {
     {
         auto db = collkal::Database::open(root);
         auto coll = db->collection("docs");
-        assert(coll->count() == 2);
+        REQUIRE(coll->count() == 2);
         coll->remove({"b"});
-        assert(coll->count() == 1);
+        REQUIRE(coll->count() == 1);
         db->close();
     }
 
@@ -41,7 +53,7 @@ int main() {
     {
         auto db = collkal::Database::open(root);
         auto coll = db->collection("docs");
-        assert(coll->count() == 1);
+        REQUIRE(coll->count() == 1);
         db->close();
     }
 

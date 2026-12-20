@@ -16,7 +16,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Build library (--release)
-        run: ./scripts/build.sh --release
+        run: bash ./scripts/build.sh --release
 
   build-linux:
     name: Build (Linux)
@@ -27,7 +27,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Build library (--release)
-        run: ./scripts/build.sh --release
+        run: bash ./scripts/build.sh --release
 
   test-linux:
     name: Test (Linux CPU)
@@ -38,7 +38,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Run C++20 & Python unit tests
-        run: ./scripts/test.sh
+        run: bash ./scripts/test.sh
 
   test-macos:
     name: Test (macOS)
@@ -49,7 +49,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Run C++20 & Python unit tests
-        run: ./scripts/test.sh
+        run: bash ./scripts/test.sh
 
   example-macos:
     name: Example (macOS)
@@ -60,7 +60,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Run C++20 & Python examples
-        run: ./scripts/example.sh
+        run: bash ./scripts/example.sh
 
   example-linux:
     name: Example (Linux)
@@ -71,7 +71,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Run C++20 & Python examples
-        run: ./scripts/example.sh
+        run: bash ./scripts/example.sh
 
   macos-aggregate:
     name: macOS (build + test)

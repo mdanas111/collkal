@@ -8,6 +8,20 @@ version = "0.2.0"
 description = "Collkal embedded vector storage engine and HTTP SDK for Python"
 requires-python = ">=3.10"
 license = { text = "MIT" }
+keywords = [
+  "vector-database",
+  "vector-search",
+  "nearest-neighbor-search",
+  "similarity-search",
+  "hnsw",
+  "embeddings",
+  "embedded-database",
+  "write-ahead-log",
+  "crc32",
+  "crash-recovery",
+  "metadata-filtering",
+  "semantic-search",
+]
 
 [tool.setuptools.packages.find]
 where = ["."]
