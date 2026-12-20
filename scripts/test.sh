@@ -1,18 +1,21 @@
 #!/usr/bin/env bash
-# Unit / integration tests only (VectorSwiftTests).
-# Does not build VectorSwiftExample. Mandatory before every commit.
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source=lib.sh
-source "${SCRIPT_DIR}/lib.sh"
-vs_cd_root
-vs_require_xctest
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+BUILD_DIR="${ROOT_DIR}/cpp/build"
+mkdir -p "${BUILD_DIR}"
 
-echo "==> swift --version"
-swift --version
+echo "==> Running Collkal C++20 unit tests..."
+if command -v cmake >/dev/null 2>&1; then
+  cmake -S "${ROOT_DIR}/cpp" -B "${BUILD_DIR}" -DCMAKE_BUILD_TYPE=Release >/dev/null
+  cmake --build "${BUILD_DIR}" --target CollkalTests
+  ctest --test-dir "${BUILD_DIR}" --output-on-failure
+else
+  CXX="${CXX:-g++}"
+  "${CXX}" -std=c++20 -O2 -Wall -Wextra -I"${ROOT_DIR}/cpp/include" \
+    "${ROOT_DIR}/cpp/tests/collkal_tests.cpp" -o "${BUILD_DIR}/CollkalTests"
+  "${BUILD_DIR}/CollkalTests"
+fi
 
-echo "==> Test (VectorSwiftTests; example product is not built)"
-swift test "$@"
-
-echo "==> Unit tests passed"
+echo "==> Running Collkal Python 3 unit tests..."
+python3 -m unittest discover -s "${ROOT_DIR}/python/tests" -p "test_*.py" -v

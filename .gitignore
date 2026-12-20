@@ -1,20 +1,26 @@
-# Local notes / planning (never publish)
+# Node.js / Vite
+node_modules/
+dist/
+.collkal-data/
+.collkal-quickstart/
+
+# C++ build artifacts
+build/
+cpp/build/
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+
+# Local notes
 .local/
 AGENTS.md
-
-# SwiftPM / Xcode
-.build/
-.swiftpm/
-DerivedData/
-*.xcodeproj
-*.xcworkspace
-xcuserdata/
 
 # OS / editor
 .DS_Store
 *~
 .*.swp
-
-# Editors
 .vscode/
 .idea/
