@@ -9,7 +9,7 @@
     "nearest-neighbor-search",
     "similarity-search",
     "hnsw",
-    "embeddings",
+    "embeddings", 
     "cpp20",
     "python",
     "nodejs",
