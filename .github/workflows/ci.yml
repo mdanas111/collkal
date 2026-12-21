@@ -9,8 +9,8 @@ on:
 jobs:
   build-macos:
     name: Build (macOS)
-    runs-on: macos-15
-    steps:
+    runs-on: macos-15 
+    steps: 
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
