@@ -12,7 +12,7 @@ import {
 import { embedTextToVector } from './src/server/embeddings';
 import {
   BenchmarkConfig,
-  CollectionConfig,
+  CollectionConfig, 
   CollkalError,
   DatabaseStateResponse,
   DEFAULT_DATABASE_CONFIG,
