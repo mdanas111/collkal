@@ -33,3 +33,7 @@ find_package(Threads REQUIRED)
 add_executable(CollkalStressTests tests/collkal_stress_tests.cpp)
 target_link_libraries(CollkalStressTests PRIVATE collkal Threads::Threads)
 add_test(NAME CollkalStressTests COMMAND CollkalStressTests)
+
+add_executable(CollkalExtendedTests tests/collkal_extended_tests.cpp)
+target_link_libraries(CollkalExtendedTests PRIVATE collkal Threads::Threads)
+add_test(NAME CollkalExtendedTests COMMAND CollkalExtendedTests)
