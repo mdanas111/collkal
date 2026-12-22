@@ -9,7 +9,7 @@ from .engine import (
     ScoredPoint,
     embed_text,
 )
-
+ 
 __all__ = [
     "CollkalClient",
     "CollkalCollection",
