@@ -5,7 +5,7 @@
     "": {
       "name": "collkal-workbench",
       "dependencies": {
-        "@types/express": "^5.0.6",
+        "@types/express": "^5.0.6", 
         "@types/node": "^26.6.12",
         "express": "^5.3.0",
         "lucide-react": "^0.511.0",
