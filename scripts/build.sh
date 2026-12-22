@@ -9,7 +9,7 @@ if [[ "${1:-}" == "--release" ]]; then
   BUILD_TYPE="Release"
   CXX_OPT="-O3 -DNDEBUG"
 fi
-
+ 
 echo "==> Building Collkal C++20 library & Python bytecode (${BUILD_TYPE})..."
 
 if command -v cmake >/dev/null 2>&1; then
