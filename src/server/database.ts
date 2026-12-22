@@ -63,7 +63,7 @@ export class NodeCollkalCollection {
   private readonly disk: NodeDiskStore;
   private readonly mutableSegmentMaxPoints: number;
   private readonly mutableSegmentMaxBytes: number;
-
+ 
   private sealed: SealedSegment[] = [];
   private mutable: Map<PointID, MutableEntry> = new Map();
   private idIndex: Map<PointID, PointLocation> = new Map();
