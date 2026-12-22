@@ -173,4 +173,137 @@ export const collkalApi = {
     request<{ lines: string[] }>('/api/quickstart/cpp', {
       method: 'POST',
     }),
+
+  runLabTuner: (name: string, body: Record<string, unknown>) =>
+    request<LabTunerResponse>(`/api/collections/${encodeURIComponent(name)}/lab/tuner`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  runLabCodecs: (name: string) =>
+    request<LabCodecsResponse>(`/api/collections/${encodeURIComponent(name)}/lab/codecs`, {
+      method: 'POST',
+      body: '{}',
+    }),
+
+  runLabAnomalies: (name: string, body: { method: string; k: number; threshold: number }) =>
+    request<LabAnomaliesResponse>(`/api/collections/${encodeURIComponent(name)}/lab/anomalies`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  runLabPlan: (name: string, body: Record<string, unknown>) =>
+    request<LabPlanResponse>(`/api/collections/${encodeURIComponent(name)}/lab/plan`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  getLabVersions: (name: string) =>
+    request<LabVersionHistory>(`/api/collections/${encodeURIComponent(name)}/lab/versions`),
+
+  commitLabVersion: (name: string, message: string, tag?: string) =>
+    request<{ committed: string; history: LabVersionHistory }>(
+      `/api/collections/${encodeURIComponent(name)}/lab/versions/commit`,
+      { method: 'POST', body: JSON.stringify({ message, tag }) }
+    ),
+
+  diffLabVersions: (name: string, fromRef: string, toRef: string) =>
+    request<LabVersionDiff>(
+      `/api/collections/${encodeURIComponent(name)}/lab/versions/diff?from=${encodeURIComponent(fromRef)}&to=${encodeURIComponent(toRef)}`
+    ),
+
+  rollbackLabVersion: (name: string, targetRef: string) =>
+    request<{
+      rolledBackTo: string;
+      newHead: string;
+      deletedCount: number;
+      restoredCount: number;
+      points: LivePointInspection[];
+      history: LabVersionHistory;
+      state: DatabaseStateResponse;
+    }>(`/api/collections/${encodeURIComponent(name)}/lab/versions/rollback`, {
+      method: 'POST',
+      body: JSON.stringify({ targetRef }),
+    }),
 };
+
+export interface LabTunerPoint {
+  label: string;
+  recallAtK: number;
+  meanLatencyMs: number;
+  p95LatencyMs: number;
+  qps: number;
+  isParetoOptimal: boolean;
+}
+
+export interface LabTunerResponse {
+  collection: string;
+  metric: string;
+  vectorCount: number;
+  dimension: number;
+  topK: number;
+  targetRecall: number;
+  points: LabTunerPoint[];
+  recommended: { label: string; recallAtK: number; meanLatencyMs: number; qps: number } | null;
+}
+
+export interface LabCodecsResponse {
+  collection: string;
+  source: string;
+  vectorCount: number;
+  dimension: number;
+  codecs: Array<{ codec: string; bytes: number; ratio: number; mse: number; savingsPct: number }>;
+}
+
+export interface LabAnomaliesResponse {
+  collection: string;
+  method: string;
+  threshold: number;
+  totalPoints: number;
+  anomalyCount: number;
+  results: Array<{ id: string; score: number; isAnomaly: boolean; detail: string; title: string }>;
+}
+
+export interface LabPlanResponse {
+  collection: string;
+  numVectors: number;
+  plan: {
+    indexStrategy: string;
+    filterStrategy: string;
+    efSearch: number;
+    nprobe: number;
+    estimatedDistanceOps: number;
+    estimatedLatencyMs: number;
+    suggestCompaction: boolean;
+    reasons: string[];
+    explainText: string;
+  };
+  cache: {
+    lru: { hits: number; misses: number; size: number; capacity: number; hitRate: number };
+    semantic: { hits: number; misses: number; size: number; capacity: number; hitRate: number };
+    lastProbe: { cacheType: string; status: string; latencyMs: number; similarity: number; hitCount: number } | null;
+  };
+}
+
+export interface LabVersionHistory {
+  collection: string;
+  head: string | null;
+  tags: Record<string, string>;
+  commits: Array<{
+    versionId: string;
+    parentId: string | null;
+    message: string;
+    timestamp: number;
+    pointCount: number;
+    tags: string[];
+  }>;
+}
+
+export interface LabVersionDiff {
+  fromVersion: string;
+  toVersion: string;
+  added: string[];
+  updated: string[];
+  deleted: string[];
+  totalChanges: number;
+}

@@ -45,6 +45,7 @@ from .engine import (
 )
 from .gpu import detect_gpu_backend
 from .hnsw import HNSWIndex
+from .lab import LabService
 
 SUPPORTED_METRICS = {"l2", "l2Squared", "innerProduct", "cosine"}
 SUPPORTED_INDICES = {"flat", "hnsw"}
@@ -1056,6 +1057,7 @@ def serve_workbench(root_path: str | Path, *, host: str = "127.0.0.1", port: int
     root = Path(root_path).resolve()
     state_lock = threading.Lock()
     db_holder: dict[str, WorkbenchDatabase] = {"db": WorkbenchDatabase(root)}
+    lab_service = LabService(root)
     seed_initial_collections(db_holder["db"])
     repo_root = Path(__file__).resolve().parents[2]
 
@@ -1148,6 +1150,18 @@ def serve_workbench(root_path: str | Path, *, host: str = "127.0.0.1", port: int
                             c.export_snapshot(),
                             {"Content-Disposition": f'attachment; filename="{safe}-snapshot.json"'},
                         )
+                        return
+                    m = re.match(r"^/api/collections/([^/]+)/lab/versions$", path)
+                    if m:
+                        c = db.collection(m.group(1))
+                        self._send(200, lab_service.list_versions(c))
+                        return
+                    m = re.match(r"^/api/collections/([^/]+)/lab/versions/diff$", path)
+                    if m:
+                        c = db.collection(m.group(1))
+                        from_ref = str(qs.get("from", [""])[0])
+                        to_ref = str(qs.get("to", [""])[0])
+                        self._send(200, lab_service.diff_versions(c, from_ref, to_ref))
                         return
                 self._send(404, {"error": f"Unknown route: {path}"})
             except Exception as exc:  # noqa: BLE001
@@ -1301,6 +1315,31 @@ def serve_workbench(root_path: str | Path, *, host: str = "127.0.0.1", port: int
                         if action == "torn-wal":
                             coll.inject_torn_wal()
                             self._send(200, {"injected": True, "state": db.state_response()})
+                            return
+                    m = re.match(r"^/api/collections/([^/]+)/lab/(tuner|codecs|anomalies|plan|versions/commit|versions/rollback)$", path)
+                    if m:
+                        coll = db.collection(m.group(1))
+                        action = m.group(2)
+                        if action == "tuner":
+                            self._send(200, lab_service.run_tuner(coll, body))
+                            return
+                        if action == "codecs":
+                            self._send(200, lab_service.run_codec_comparison(coll))
+                            return
+                        if action == "anomalies":
+                            self._send(200, lab_service.run_anomaly_scan(coll, body))
+                            return
+                        if action == "plan":
+                            self._send(200, lab_service.run_plan_and_cache(coll, body))
+                            return
+                        if action == "versions/commit":
+                            self._send(201, lab_service.commit_version(coll, body))
+                            return
+                        if action == "versions/rollback":
+                            target_ref = str(body.get("targetRef") or "")
+                            res = lab_service.rollback_version(coll, target_ref)
+                            res["state"] = db.state_response()
+                            self._send(200, res)
                             return
                 self._send(404, {"error": f"Unknown route: {path}"})
             except Exception as exc:  # noqa: BLE001

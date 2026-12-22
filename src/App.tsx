@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Database as DatabaseIcon,
+  FlaskConical,
   Gauge,
   HardDrive,
   Layers,
@@ -19,6 +20,7 @@ import {
 import { collkalApi } from './api';
 import { ApiExplorerPanel } from './components/ApiExplorerPanel';
 import { BenchmarkPanel } from './components/BenchmarkPanel';
+import { LabPanel } from './components/LabPanel';
 import { NewCollectionModal } from './components/NewCollectionModal';
 import { PointsPanel } from './components/PointsPanel';
 import { SearchPanel } from './components/SearchPanel';
@@ -32,7 +34,7 @@ import {
   LivePointInspection,
 } from './shared/types';
 
-type WorkspaceTab = 'search' | 'points' | 'storage' | 'benchmark' | 'api';
+type WorkspaceTab = 'search' | 'points' | 'storage' | 'benchmark' | 'lab' | 'api';
 
 export default function App() {
   const [dbState, setDbState] = useState<DatabaseStateResponse | null>(null);
@@ -323,6 +325,7 @@ export default function App() {
     { id: 'search', label: 'Search', icon: Search },
     { id: 'points', label: 'Points', icon: List },
     { id: 'storage', label: 'Storage & WAL', icon: HardDrive },
+    { id: 'lab', label: 'Lab', icon: FlaskConical },
     { id: 'benchmark', label: 'Benchmark', icon: Gauge },
     { id: 'api', label: 'API & QuickStart', icon: Terminal },
   ];
@@ -628,6 +631,18 @@ export default function App() {
                   onDurabilityChange={(lvl) => void handleDurabilityChange(lvl)}
                   onExportSnapshot={() => void handleExportSnapshot()}
                   onImportSnapshot={(file) => void handleImportSnapshot(file)}
+                />
+              )}
+
+              {activeTab === 'lab' && (
+                <LabPanel
+                  collection={activeCollection}
+                  onRolledBack={(newState, newPoints, msg) => {
+                    setDbState(newState);
+                    setPoints(newPoints);
+                    setVersion((v) => v + 1);
+                    setNotice({ kind: 'info', text: msg });
+                  }}
                 />
               )}
             </>

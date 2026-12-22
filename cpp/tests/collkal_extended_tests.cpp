@@ -9,10 +9,12 @@
 #include <collkal/lsh.hpp>
 #include <collkal/metrics.hpp>
 #include <collkal/multivector.hpp>
+#include <collkal/planner.hpp>
 #include <collkal/rp_tree.hpp>
 #include <collkal/sharding.hpp>
 #include <collkal/sparse.hpp>
 #include <collkal/telemetry.hpp>
+#include <collkal/versioning.hpp>
 #include <collkal/wal_tools.hpp>
 
 #include <chrono>
@@ -436,6 +438,39 @@ void test_clustering_eval() {
     REQUIRE(approx(adjusted_rand_index(labels, {1, 1, 1, 0, 0, 0}), 1.0));
 }
 
+void test_planner_and_versioning() {
+    collkal::planner::CollectionProfile prof;
+    prof.num_vectors = 50000;
+    prof.dimension = 128;
+    prof.has_bm25 = true;
+    prof.tombstone_ratio = 0.3;
+    collkal::planner::QueryShape qs;
+    qs.top_k = 10;
+    qs.has_text_query = true;
+    qs.has_filter = true;
+    qs.estimated_selectivity = 0.05;
+    const auto plan = collkal::planner::plan_query(prof, qs);
+    REQUIRE(plan.index_strategy == "hybrid_rrf");
+    REQUIRE(plan.filter_strategy == "pre_filter");
+    REQUIRE(plan.suggest_compaction);
+    REQUIRE(collkal::planner::explain_plan(plan).find("hybrid_rrf") != std::string::npos);
+
+    collkal::versioning::VersionHistory hist("kb");
+    const std::uint32_t d1 = collkal::versioning::digest_point("p1", {1.0f, 0.0f}, "{\"v\":1}");
+    const std::uint32_t d2 = collkal::versioning::digest_point("p2", {0.0f, 1.0f}, "{\"v\":1}");
+    const std::uint32_t d1_v2 = collkal::versioning::digest_point("p1", {1.0f, 0.0f}, "{\"v\":2}");
+    const std::uint32_t d3 = collkal::versioning::digest_point("p3", {0.5f, 0.5f}, "{\"v\":1}");
+    const auto c1 = hist.commit({{"p1", d1}, {"p2", d2}}, "init", "v1");
+    const auto c2 = hist.commit({{"p1", d1_v2}, {"p3", d3}}, "update");
+    const auto diff = hist.diff("v1", c2.version_id);
+    REQUIRE(diff.added.size() == 1 && diff.added[0] == "p3");
+    REQUIRE(diff.updated.size() == 1 && diff.updated[0] == "p1");
+    REQUIRE(diff.deleted.size() == 1 && diff.deleted[0] == "p2");
+    const auto rb = hist.rollback_plan(c1.version_id);
+    REQUIRE(rb.restore_ids.size() == 2 && rb.delete_ids.size() == 1);
+    REQUIRE(hist.lineage().size() == 2);
+}
+
 }  // namespace
 
 int main() {
@@ -449,6 +484,7 @@ int main() {
     test_formats_wal_and_telemetry();
     test_lsh_and_anomaly();
     test_clustering_eval();
+    test_planner_and_versioning();
     std::cout << "All Collkal C++20 extended subsystem tests passed.\n";
     return 0;
 }
