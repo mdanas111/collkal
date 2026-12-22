@@ -162,7 +162,7 @@ class BM25Index:
         snippets: list[str] = []
         for key, value in text_or_payload.items():
             if value is None:
-                continue
+                continue 
             field_text = (
                 " ".join(str(x) for x in value)
                 if isinstance(value, (list, tuple))
