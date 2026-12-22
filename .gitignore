@@ -7,7 +7,7 @@ dist/
 # C++ build artifacts
 build/
 cpp/build/
-
+ 
 # Python
 __pycache__/
 *.py[cod]
@@ -20,7 +20,7 @@ AGENTS.md
 
 # OS / editor
 .DS_Store
-*~
+*~ 
 .*.swp
 .vscode/
 .idea/
