@@ -27,7 +27,7 @@ def main() -> None:
             ("compact-doc", "Segment compaction merges binary VECTORS.bin files and reclaims tombstones", "storage", 2025),
         ]
         coll.upsert(
-            [
+            [ 
                 Point(
                     id=doc_id,
                     vector=embed_text(text, 64),
