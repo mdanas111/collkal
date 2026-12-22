@@ -41,7 +41,7 @@ class CollkalPythonEngineTests(unittest.TestCase):
         self.assertAlmostEqual(dists_l2[0], 0.0, places=5)
         self.assertAlmostEqual(dists_l2[1], 2.0 ** 0.5, places=5)
 
-        dists_ip, _ = batch_distances(query, vectors, metric="innerProduct")
+        dists_ip, _ = batch_distances(query, vectors, metric="innerProduct") 
         self.assertAlmostEqual(dists_ip[0], -1.0, places=5)
         self.assertAlmostEqual(dists_ip[1], 0.0, places=5)
 
