@@ -1,4 +1,4 @@
-import { FormEvent, useEffect, useState } from 'react';
+import { FormEvent, useEffect, useMemo, useState } from 'react';
 import { Filter, Plus, Search, X } from 'lucide-react';
 import { collkalApi } from '../api';
 import {
@@ -8,8 +8,10 @@ import {
   LivePointInspection,
   MetadataFilter,
   payloadToPlain,
+  SearchMode,
   SearchResponse,
 } from '../shared/types';
+import { HnswGraphPanel } from './HnswGraphPanel';
 import { VectorScatterPlot } from './VectorScatterPlot';
 
 interface SearchPanelProps {
@@ -38,6 +40,8 @@ export function SearchPanel({ collection, points, version }: SearchPanelProps) {
   const [efValue, setEfValue] = useState(String(collection.config.hnsw?.efSearch ?? 48));
   const [withPayload, setWithPayload] = useState(true);
   const [withVector, setWithVector] = useState(false);
+  const [searchMode, setSearchMode] = useState<SearchMode>(isSemanticDefault ? 'hybrid' : 'vector');
+  const [vizTab, setVizTab] = useState<'scatter' | 'graph'>('scatter');
 
   // Metadata filter builder state
   const [combinator, setCombinator] = useState<'and' | 'or'>('and');
@@ -79,6 +83,7 @@ export function SearchPanel({ collection, points, version }: SearchPanelProps) {
           withVector,
           ef,
           filter,
+          mode: searchMode,
         });
         setResponse(res);
       } else {
@@ -137,13 +142,14 @@ export function SearchPanel({ collection, points, version }: SearchPanelProps) {
   };
 
   const hits = response?.hits ?? [];
+  const hitIdSet = useMemo(() => new Set(hits.map((h) => h.id)), [hits]);
 
   return (
     <div className="space-y-6">
       {/* Search Form */}
       <form
         onSubmit={handleSubmit}
-        className="bg-white border border-slate-200 rounded-lg p-5 space-y-4"
+        className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-5 space-y-4"
       >
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -157,29 +163,49 @@ export function SearchPanel({ collection, points, version }: SearchPanelProps) {
             </p>
           </div>
 
-          <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-md">
-            <button
-              type="button"
-              onClick={() => setQueryMode('text')}
-              className={`px-3 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
-                queryMode === 'text'
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Semantic Text
-            </button>
-            <button
-              type="button"
-              onClick={() => setQueryMode('vector')}
-              className={`px-3 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
-                queryMode === 'vector'
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Raw Vector
-            </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {queryMode === 'text' && (
+              <div className="flex items-center gap-0.5 p-1 bg-slate-100 dark:bg-slate-800 rounded-md">
+                {(['vector', 'bm25', 'hybrid'] as SearchMode[]).map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => setSearchMode(m)}
+                    className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
+                      searchMode === m
+                        ? 'bg-white dark:bg-slate-900 text-blue-700 dark:text-blue-400 shadow-xs'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                    }`}
+                  >
+                    {m === 'vector' ? 'Vector' : m === 'bm25' ? 'BM25' : 'Hybrid RRF'}
+                  </button>
+                ))}
+              </div>
+            )}
+            <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-md">
+              <button
+                type="button"
+                onClick={() => setQueryMode('text')}
+                className={`px-3 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
+                  queryMode === 'text'
+                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                }`}
+              >
+                Semantic Text
+              </button>
+              <button
+                type="button"
+                onClick={() => setQueryMode('vector')}
+                className={`px-3 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
+                  queryMode === 'vector'
+                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                }`}
+              >
+                Raw Vector
+              </button>
+            </div>
           </div>
         </div>
 
@@ -451,13 +477,47 @@ export function SearchPanel({ collection, points, version }: SearchPanelProps) {
           )}
         </div>
 
-        <div className="xl:col-span-5">
-          <VectorScatterPlot
-            points={points}
-            queryVector={response?.queryVector ?? null}
-            results={hits}
-            dimension={collection.config.dimension}
-          />
+        <div className="xl:col-span-5 space-y-3">
+          <div className="flex items-center justify-end gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-md w-fit ml-auto">
+            <button
+              type="button"
+              onClick={() => setVizTab('scatter')}
+              className={`px-2.5 py-1 text-xs font-medium rounded transition-colors ${
+                vizTab === 'scatter'
+                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400'
+              }`}
+            >
+              2D PCA Plot
+            </button>
+            <button
+              type="button"
+              onClick={() => setVizTab('graph')}
+              className={`px-2.5 py-1 text-xs font-medium rounded transition-colors ${
+                vizTab === 'graph'
+                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400'
+              }`}
+            >
+              HNSW Graph
+            </button>
+          </div>
+
+          {vizTab === 'scatter' ? (
+            <VectorScatterPlot
+              points={points}
+              queryVector={response?.queryVector ?? null}
+              results={hits}
+              dimension={collection.config.dimension}
+            />
+          ) : (
+            <HnswGraphPanel
+              collectionName={collection.name}
+              isHnsw={collection.config.index === 'hnsw'}
+              version={version}
+              highlightIds={hitIdSet}
+            />
+          )}
         </div>
       </div>
     </div>

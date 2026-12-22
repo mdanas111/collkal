@@ -11,10 +11,25 @@ target_include_directories(collkal INTERFACE
     $<INSTALL_INTERFACE:include>
 )
  
+add_library(collkal_c src/c_api.cpp)
+target_link_libraries(collkal_c PUBLIC collkal)
+
 add_executable(CollkalExample examples/quickstart.cpp)
 target_link_libraries(CollkalExample PRIVATE collkal)
+
+add_executable(collkal_cli tools/collkal_cli.cpp)
+target_link_libraries(collkal_cli PRIVATE collkal)
 
 enable_testing()
 add_executable(CollkalTests tests/collkal_tests.cpp)
 target_link_libraries(CollkalTests PRIVATE collkal)
 add_test(NAME CollkalTests COMMAND CollkalTests)
+
+add_executable(CollkalAdvancedTests tests/collkal_advanced_tests.cpp)
+target_link_libraries(CollkalAdvancedTests PRIVATE collkal collkal_c)
+add_test(NAME CollkalAdvancedTests COMMAND CollkalAdvancedTests)
+
+find_package(Threads REQUIRED)
+add_executable(CollkalStressTests tests/collkal_stress_tests.cpp)
+target_link_libraries(CollkalStressTests PRIVATE collkal Threads::Threads)
+add_test(NAME CollkalStressTests COMMAND CollkalStressTests)

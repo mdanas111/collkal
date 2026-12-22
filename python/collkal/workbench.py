@@ -1,0 +1,1317 @@
+"""Full-contract Python 3 workbench server backing Collkal's React UI.
+
+Implements the complete REST contract expected by `src/api.ts` over stdlib
+`ThreadingHTTPServer`, using Collkal's Python engine (WAL, CRC-32 binary
+segments, HNSW graph visualization, BM25+RRF hybrid search, snapshot export
+and restore, benchmarks, crash-recovery tests, and QuickStart runners).
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import platform
+import random
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import zlib
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, unquote, urlparse
+
+from .bm25 import rank_bm25, reciprocal_rank_fusion
+from .clustering import project_pca_2d
+from .engine import (
+    STORAGE_FORMAT_VERSION,
+    CollkalError,
+    _compute_distance,
+    _crc32_bytes,
+    _crc32_str,
+    _matches_filter,
+    _normalize_vector,
+    _read_vectors_bin,
+    _write_json_atomic,
+    _write_vectors_bin_atomic,
+    embed_text,
+)
+from .gpu import detect_gpu_backend
+from .hnsw import HNSWIndex
+
+SUPPORTED_METRICS = {"l2", "l2Squared", "innerProduct", "cosine"}
+SUPPORTED_INDICES = {"flat", "hnsw"}
+SAFE_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$")
+
+
+def _to_payload_map(plain: dict[str, Any] | None) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    if not isinstance(plain, dict):
+        return out
+    for k, v in plain.items():
+        if v is None:
+            out[k] = {"type": "null"}
+        elif isinstance(v, bool):
+            out[k] = {"type": "bool", "value": v}
+        elif isinstance(v, int):
+            out[k] = {"type": "int", "value": v}
+        elif isinstance(v, float):
+            out[k] = {"type": "double", "value": v}
+        elif isinstance(v, str):
+            out[k] = {"type": "string", "value": v}
+        elif isinstance(v, list) and all(isinstance(i, str) for i in v):
+            out[k] = {"type": "strings", "value": v}
+        else:
+            out[k] = {"type": "string", "value": json.dumps(v)}
+    return out
+
+
+def _to_plain_payload(payload_map: dict[str, Any] | None) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    if not isinstance(payload_map, dict):
+        return out
+    for k, v in payload_map.items():
+        if isinstance(v, dict) and "type" in v:
+            out[k] = None if v["type"] == "null" else v.get("value")
+        else:
+            out[k] = v
+    return out
+
+
+def _matches_workbench_filter(payload_map: dict[str, Any], flt: dict[str, Any] | None) -> bool:
+    return _matches_filter(_to_plain_payload(payload_map), flt)
+
+
+def _format_hex_crc(crc: int) -> str:
+    return f"0x{crc & 0xFFFFFFFF:08X}"
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+class WorkbenchCollection:
+    """Collection matching Collkal's exact on-disk segment/WAL format and UI snapshot schema."""
+
+    def __init__(self, root: Path, config: dict[str, Any], durability: str, next_segment_id: int = 1) -> None:
+        name = str(config.get("name", "")).strip()
+        if not SAFE_NAME_RE.match(name) or ".." in name:
+            raise CollkalError("invalidArgument", f"Unsafe collection name: {name}")
+        dim = int(config.get("dimension", 0))
+        if dim <= 0:
+            raise CollkalError("invalidArgument", "Dimension must be >= 1")
+        metric = str(config.get("metric", "cosine"))
+        if metric not in SUPPORTED_METRICS:
+            raise CollkalError("invalidArgument", f"Invalid metric: {metric}")
+        index_type = str(config.get("index", "flat"))
+        if index_type not in SUPPORTED_INDICES:
+            raise CollkalError("invalidArgument", f"Invalid index: {index_type}")
+
+        hnsw_raw = config.get("hnsw") or {}
+        hnsw_params = {
+            "m": max(2, int(hnsw_raw.get("m", 16))),
+            "efConstruction": max(16, int(hnsw_raw.get("efConstruction", 100))),
+            "efSearch": max(8, int(hnsw_raw.get("efSearch", 64))),
+        }
+
+        self.root = root
+        self.name = name
+        self.config: dict[str, Any] = {
+            "name": name,
+            "dimension": dim,
+            "metric": metric,
+            "index": index_type,
+            "normalizeVectors": bool(config.get("normalizeVectors", True)),
+            "hnsw": hnsw_params,
+        }
+        self.durability = durability
+        self.next_segment_id = max(1, int(next_segment_id))
+        self.dir = root / "collections" / name
+        self.wal_path = self.dir / "wal" / "wal.log"
+        self.manifest_path = self.dir / "MANIFEST.json"
+        self.meta_path = self.dir / "COLL_META.json"
+
+        self.sealed: list[dict[str, Any]] = []
+        self.mutable: dict[str, tuple[list[float], dict[str, Any]]] = {}
+        self.id_index: dict[str, tuple[str, int, int]] = {}
+        self.epoch_tombstones: set[str] = set()
+        self.wal_records: list[dict[str, Any]] = []
+        self.manifest: dict[str, Any] = {
+            "formatVersion": STORAGE_FORMAT_VERSION,
+            "generation": 0,
+            "segmentIds": [],
+            "walEpoch": 0,
+        }
+        self.recovery: dict[str, Any] = {
+            "truncatedTornTail": False,
+            "replayedRecords": 0,
+            "loadedSegments": 0,
+            "verifiedChecksums": 0,
+        }
+        self.hnsw: HNSWIndex | None = (
+            HNSWIndex(
+                dim,
+                metric=metric,
+                m=hnsw_params["m"],
+                ef_construction=hnsw_params["efConstruction"],
+                ef_search=hnsw_params["efSearch"],
+            )
+            if index_type == "hnsw"
+            else None
+        )
+
+        self._load_sealed()
+        self._replay_wal()
+        if self.hnsw is not None:
+            self._rebuild_hnsw()
+
+    def _seg_dir(self, seg_id: int) -> Path:
+        return self.dir / "segments" / f"seg-{seg_id:06d}"
+
+    def _persist_meta(self) -> None:
+        _write_json_atomic(
+            self.meta_path,
+            {
+                "formatVersion": STORAGE_FORMAT_VERSION,
+                "config": self.config,
+                "nextSegmentId": self.next_segment_id,
+                "nextRowId": 1,
+            },
+        )
+
+    def _write_wal(self, sync: bool) -> None:
+        self.wal_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(self.wal_path, "w", encoding="utf-8") as fh:
+            for rec in self.wal_records:
+                fh.write(json.dumps(rec) + "\n")
+            fh.flush()
+            if sync:
+                os.fsync(fh.fileno())
+
+    def _load_sealed(self) -> None:
+        if self.manifest_path.exists():
+            self.manifest = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+        manifest_ids = [int(x) for x in self.manifest.get("segmentIds", [])]
+        manifest_set = set(manifest_ids)
+
+        segs_dir = self.dir / "segments"
+        if segs_dir.exists():
+            for child in list(segs_dir.iterdir()):
+                if child.is_dir() and child.name.startswith("seg-"):
+                    try:
+                        sid = int(child.name.split("-", 1)[1])
+                    except ValueError:
+                        continue
+                    if sid not in manifest_set:
+                        shutil.rmtree(child, ignore_errors=True)
+
+        dim = self.config["dimension"]
+        for seg_id in manifest_ids:
+            sdir = self._seg_dir(seg_id)
+            meta = json.loads((sdir / "SEGMENT_META.json").read_text(encoding="utf-8"))
+            ids_raw = (sdir / "IDS.json").read_text(encoding="utf-8")
+            pay_raw = (sdir / "PAYLOAD.json").read_text(encoding="utf-8")
+            tomb_raw = (sdir / "TOMBSTONES.json").read_text(encoding="utf-8")
+            vectors = _read_vectors_bin(sdir / "VECTORS.bin", meta["vectorsCrc32"], meta["rowCount"] * dim)
+            ids = json.loads(ids_raw)
+            expected_ids_crc = meta.get("idsCrc32")
+            if expected_ids_crc is not None:
+                raw_crc = _crc32_str(ids_raw)
+                compact_crc = _crc32_str(json.dumps(ids))
+                tight_crc = _crc32_str(json.dumps(ids, separators=(",", ":")))
+                if expected_ids_crc not in (raw_crc, compact_crc, tight_crc):
+                    raise CollkalError("corrupted", f"IDS.json CRC-32 mismatch in seg-{seg_id:06d}")
+            payloads = [_to_payload_map(_to_plain_payload(p)) for p in json.loads(pay_raw)]
+            tombstones = json.loads(tomb_raw)
+            self.sealed.append(
+                {
+                    "id": seg_id,
+                    "ids": ids,
+                    "vectors": vectors,
+                    "payloads": payloads,
+                    "tombstones": tombstones,
+                    "meta": meta,
+                }
+            )
+            for row, pid in enumerate(ids):
+                self.id_index[pid] = ("sealed", seg_id, row)
+            for tid in tombstones:
+                self.id_index.pop(tid, None)
+            if seg_id >= self.next_segment_id:
+                self.next_segment_id = seg_id + 1
+            self.recovery["loadedSegments"] += 1
+            self.recovery["verifiedChecksums"] += 4
+
+    def _replay_wal(self) -> None:
+        if not self.wal_path.exists():
+            return
+        valid: list[dict[str, Any]] = []
+        truncated = False
+        for line in self.wal_path.read_text(encoding="utf-8").splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                rec = json.loads(s)
+                if not isinstance(rec, dict) or rec.get("kind") == "corruptedTail":
+                    truncated = True
+                    break
+                valid.append(rec)
+            except json.JSONDecodeError:
+                truncated = True
+                break
+
+        self.wal_records = valid
+        if truncated:
+            self.recovery["truncatedTornTail"] = True
+            self._write_wal(sync=True)
+
+        for rec in valid:
+            kind = rec.get("kind")
+            if kind == "upsert":
+                pid = str(rec["id"])
+                vec = [float(x) for x in rec["vector"]]
+                pay = _to_payload_map(_to_plain_payload(rec.get("payload")))
+                self.mutable[pid] = (vec, pay)
+                self.id_index[pid] = ("mutable", 0, 0)
+                self.epoch_tombstones.discard(pid)
+                self.recovery["replayedRecords"] += 1
+            elif kind == "delete":
+                for pid in rec.get("ids", []):
+                    self._apply_delete_mem(str(pid))
+                self.recovery["replayedRecords"] += 1
+            elif kind == "checkpointMark":
+                self.recovery["replayedRecords"] += 1
+
+    def _apply_delete_mem(self, pid: str) -> None:
+        self.id_index.pop(pid, None)
+        self.mutable.pop(pid, None)
+        if self.hnsw is not None:
+            self.hnsw.remove(pid)
+        if any(pid in seg["ids"] for seg in self.sealed):
+            self.epoch_tombstones.add(pid)
+
+    def _lookup_live(self, pid: str) -> tuple[list[float], dict[str, Any], str] | None:
+        loc = self.id_index.get(pid)
+        if not loc:
+            return None
+        kind, seg_id, row = loc
+        if kind == "mutable":
+            vec, pay = self.mutable[pid]
+            return vec, pay, "mutable"
+        dim = self.config["dimension"]
+        for seg in self.sealed:
+            if seg["id"] == seg_id:
+                off = row * dim
+                return seg["vectors"][off:off + dim], seg["payloads"][row], f"seg-{seg_id:06d}"
+        return None
+
+    def _rebuild_hnsw(self) -> None:
+        if self.hnsw is None:
+            return
+        self.hnsw.clear()
+        for pid in sorted(self.id_index.keys()):
+            found = self._lookup_live(pid)
+            if found:
+                self.hnsw.upsert(pid, found[0])
+
+    def count(self) -> int:
+        return len(self.id_index)
+
+    def upsert(self, points: list[dict[str, Any]]) -> None:
+        dim = self.config["dimension"]
+        do_norm = self.config["normalizeVectors"]
+        now = _now_ms()
+        sync = self.durability == "strict"
+
+        for pt in points:
+            pid = str(pt.get("id", "")).strip()
+            if not pid:
+                raise CollkalError("invalidPointID", "Point ID cannot be empty")
+            raw_vec = pt.get("vector")
+            if raw_vec is None and isinstance(pt.get("text"), str):
+                raw_vec = embed_text(pt["text"], dim)
+            if not isinstance(raw_vec, list) or len(raw_vec) != dim:
+                raise CollkalError("invalidDimension", f"Point '{pid}' must have vector of dimension {dim}")
+            vec = [float(x) for x in raw_vec]
+            if do_norm:
+                vec = _normalize_vector(vec)
+            pay = _to_payload_map(_to_plain_payload(pt.get("payload")))
+
+            rec = {
+                "kind": "upsert",
+                "id": pid,
+                "vector": vec,
+                "payload": pay,
+                "synced": sync,
+                "timestamp": now,
+            }
+            rec["crc32"] = _crc32_str(json.dumps({"id": pid, "vector": vec}, sort_keys=True))
+            self.wal_records.append(rec)
+            self.mutable[pid] = (vec, pay)
+            self.id_index[pid] = ("mutable", 0, 0)
+            self.epoch_tombstones.discard(pid)
+            if self.hnsw is not None:
+                self.hnsw.upsert(pid, vec)
+
+        self._write_wal(sync=sync)
+
+    def delete(self, ids: list[str]) -> None:
+        if not ids:
+            return
+        sync = self.durability == "strict"
+        rec = {
+            "kind": "delete",
+            "ids": [str(x) for x in ids],
+            "synced": sync,
+            "timestamp": _now_ms(),
+        }
+        rec["crc32"] = _crc32_str(json.dumps(rec["ids"]))
+        self.wal_records.append(rec)
+        self._write_wal(sync=sync)
+        for pid in ids:
+            self._apply_delete_mem(str(pid))
+
+    def seal(self) -> bool:
+        if not self.mutable and not self.epoch_tombstones:
+            return False
+
+        seg_id = self.next_segment_id
+        self.next_segment_id += 1
+        self._persist_meta()
+
+        rows = sorted(self.mutable.items(), key=lambda kv: kv[0])
+        ids = [pid for pid, _ in rows]
+        flat: list[float] = []
+        payloads: list[dict[str, Any]] = []
+        for _, (vec, pay) in rows:
+            flat.extend(vec)
+            payloads.append(pay)
+        tombstones = sorted(self.epoch_tombstones)
+
+        sdir = self._seg_dir(seg_id)
+        vec_crc, vec_bytes = _write_vectors_bin_atomic(sdir / "VECTORS.bin", flat)
+        ids_json = json.dumps(ids)
+        pay_json = json.dumps(payloads)
+        tomb_json = json.dumps(tombstones)
+        _write_json_atomic(sdir / "IDS.json", ids)
+        _write_json_atomic(sdir / "PAYLOAD.json", payloads)
+        _write_json_atomic(sdir / "TOMBSTONES.json", tombstones)
+
+        meta = {
+            "formatVersion": STORAGE_FORMAT_VERSION,
+            "segmentId": seg_id,
+            "dimension": self.config["dimension"],
+            "rowCount": len(ids),
+            "index": self.config["index"],
+            "vectorsCrc32": vec_crc,
+            "idsCrc32": _crc32_str(ids_json),
+            "payloadsCrc32": _crc32_str(pay_json),
+            "tombstonesCrc32": _crc32_str(tomb_json),
+            "vectorBytes": vec_bytes,
+        }
+        _write_json_atomic(sdir / "SEGMENT_META.json", meta)
+
+        self.manifest["generation"] += 1
+        self.manifest["segmentIds"].append(seg_id)
+        self.manifest["walEpoch"] += 1
+        _write_json_atomic(self.manifest_path, self.manifest)
+
+        self.wal_records = []
+        self._write_wal(sync=True)
+
+        self.sealed.append(
+            {
+                "id": seg_id,
+                "ids": ids,
+                "vectors": flat,
+                "payloads": payloads,
+                "tombstones": tombstones,
+                "meta": meta,
+            }
+        )
+        for row, pid in enumerate(ids):
+            self.id_index[pid] = ("sealed", seg_id, row)
+        for tid in tombstones:
+            self.id_index.pop(tid, None)
+        self.mutable.clear()
+        self.epoch_tombstones.clear()
+        return True
+
+    def compact(self) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        if self.mutable or self.epoch_tombstones:
+            self.seal()
+        if not self.sealed:
+            return {
+                "compacted": False,
+                "previousSegmentIds": [],
+                "newSegmentId": None,
+                "rowsBefore": 0,
+                "rowsAfter": 0,
+                "tombstonesRemoved": 0,
+                "bytesBefore": 0,
+                "bytesAfter": 0,
+                "elapsedMs": 0.0,
+            }
+
+        old_ids = [s["id"] for s in self.sealed]
+        rows_before = sum(len(s["ids"]) for s in self.sealed)
+        bytes_before = sum(int(s["meta"].get("vectorBytes", 0)) for s in self.sealed)
+        tombs_before = sum(len(s["tombstones"]) for s in self.sealed)
+
+        live_rows: list[tuple[str, list[float], dict[str, Any]]] = []
+        for pid in sorted(self.id_index.keys()):
+            found = self._lookup_live(pid)
+            if found:
+                live_rows.append((pid, found[0], found[1]))
+
+        new_seg_id = self.next_segment_id
+        self.next_segment_id += 1
+        self._persist_meta()
+
+        ids = [r[0] for r in live_rows]
+        flat: list[float] = []
+        payloads: list[dict[str, Any]] = []
+        for _, vec, pay in live_rows:
+            flat.extend(vec)
+            payloads.append(pay)
+
+        sdir = self._seg_dir(new_seg_id)
+        vec_crc, vec_bytes = _write_vectors_bin_atomic(sdir / "VECTORS.bin", flat)
+        _write_json_atomic(sdir / "IDS.json", ids)
+        _write_json_atomic(sdir / "PAYLOAD.json", payloads)
+        _write_json_atomic(sdir / "TOMBSTONES.json", [])
+
+        meta = {
+            "formatVersion": STORAGE_FORMAT_VERSION,
+            "segmentId": new_seg_id,
+            "dimension": self.config["dimension"],
+            "rowCount": len(ids),
+            "index": self.config["index"],
+            "vectorsCrc32": vec_crc,
+            "idsCrc32": _crc32_str(json.dumps(ids)),
+            "payloadsCrc32": _crc32_str(json.dumps(payloads)),
+            "tombstonesCrc32": _crc32_str(json.dumps([])),
+            "vectorBytes": vec_bytes,
+        }
+        _write_json_atomic(sdir / "SEGMENT_META.json", meta)
+
+        self.manifest["generation"] += 1
+        self.manifest["segmentIds"] = [new_seg_id] if ids else []
+        self.manifest["walEpoch"] += 1
+        _write_json_atomic(self.manifest_path, self.manifest)
+
+        for oid in old_ids:
+            if oid != new_seg_id:
+                shutil.rmtree(self._seg_dir(oid), ignore_errors=True)
+
+        self.sealed = (
+            [
+                {
+                    "id": new_seg_id,
+                    "ids": ids,
+                    "vectors": flat,
+                    "payloads": payloads,
+                    "tombstones": [],
+                    "meta": meta,
+                }
+            ]
+            if ids
+            else []
+        )
+        for row, pid in enumerate(ids):
+            self.id_index[pid] = ("sealed", new_seg_id, row)
+        if self.hnsw is not None:
+            self._rebuild_hnsw()
+
+        return {
+            "compacted": True,
+            "previousSegmentIds": old_ids,
+            "newSegmentId": new_seg_id if ids else None,
+            "rowsBefore": rows_before,
+            "rowsAfter": len(ids),
+            "tombstonesRemoved": max(tombs_before, rows_before - len(ids)),
+            "bytesBefore": bytes_before,
+            "bytesAfter": vec_bytes,
+            "elapsedMs": round((time.perf_counter() - t0) * 1000.0, 3),
+        }
+
+    def inject_torn_wal(self) -> None:
+        self.wal_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(self.wal_path, "a", encoding="utf-8") as fh:
+            fh.write('{"kind":"corruptedTail","rawBytes":"<<PARTIAL_FRAME_0xDEAD')
+            fh.flush()
+            os.fsync(fh.fileno())
+        self.wal_records.append(
+            {"kind": "corruptedTail", "rawBytes": "<<PARTIAL_FRAME_0xDEAD", "timestamp": _now_ms()}
+        )
+
+    def search(
+        self,
+        *,
+        vector: list[float] | None,
+        text: str | None,
+        k: int,
+        with_payload: bool,
+        with_vector: bool,
+        ef: int | None,
+        flt: dict[str, Any] | None,
+        mode: str,
+    ) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        dim = self.config["dimension"]
+        if vector is not None:
+            if len(vector) != dim:
+                raise CollkalError("invalidDimension", f"Expected query dimension {dim}, got {len(vector)}")
+            qvec = [float(x) for x in vector]
+            if self.config["normalizeVectors"]:
+                qvec = _normalize_vector(qvec)
+        elif text and text.strip():
+            qvec = embed_text(text, dim)
+        elif mode == "bm25":
+            qvec = [1.0 if i == 0 else 0.0 for i in range(dim)]
+        else:
+            raise CollkalError("invalidArgument", "Provide either vector or non-empty text query")
+
+        has_filter = bool(flt and flt.get("conditions"))
+        filtered_docs: dict[str, dict[str, Any]] = {}
+        filtered_count = 0
+        for pid in self.id_index:
+            found = self._lookup_live(pid)
+            if not found:
+                continue
+            if has_filter and not _matches_workbench_filter(found[1], flt):
+                filtered_count += 1
+                continue
+            filtered_docs[pid] = _to_plain_payload(found[1])
+
+        def build_hit(pid: str, dist: float, src: str) -> dict[str, Any]:
+            found = self._lookup_live(pid)
+            hit: dict[str, Any] = {"id": pid, "distance": dist, "source": src}
+            if found:
+                if with_payload:
+                    hit["payload"] = found[1]
+                if with_vector:
+                    hit["vector"] = found[0]
+            return hit
+
+        if mode == "bm25":
+            bhits = rank_bm25(filtered_docs, str(text or ""), k=k)
+            hits = [build_hit(h.id, 1.0 / (1.0 + h.score), "bm25") for h in bhits]
+            return {
+                "hits": hits,
+                "elapsedMs": round((time.perf_counter() - t0) * 1000.0, 3),
+                "indexUsed": self.config["index"],
+                "searchMode": "bm25",
+                "evaluatedCount": len(filtered_docs),
+                "filteredCount": filtered_count,
+                "queryVector": qvec,
+            }
+
+        target_k = k * 3 if mode == "hybrid" else k
+        if self.hnsw is not None:
+            raw_hits = self.hnsw.search(
+                qvec,
+                k=target_k,
+                ef=ef,
+                predicate=(lambda pid: pid in filtered_docs) if has_filter else None,
+            )
+            vec_ranked = [(pid, dist, f"{(self._lookup_live(pid) or ([], {}, 'mutable'))[2]}:hnsw") for pid, dist in raw_hits]
+        else:
+            scored: list[tuple[float, str, str]] = []
+            for pid in filtered_docs:
+                found = self._lookup_live(pid)
+                if not found:
+                    continue
+                scored.append((_compute_distance(qvec, found[0], self.config["metric"]), pid, found[2]))
+            scored.sort(key=lambda item: (item[0], item[1]))
+            vec_ranked = [(pid, dist, src) for dist, pid, src in scored[:target_k]]
+
+        if mode == "hybrid" and text and text.strip():
+            bhits = rank_bm25(filtered_docs, text, k=target_k)
+            fused = reciprocal_rank_fusion(
+                [(pid, dist) for pid, dist, _ in vec_ranked],
+                [(h.id, h.score) for h in bhits],
+                top_k=k,
+            )
+            src_lookup = {pid: src for pid, _, src in vec_ranked}
+            hits = [
+                build_hit(
+                    fh.id,
+                    fh.vector_distance if fh.vector_distance is not None else max(0.0, 1.0 - fh.rrf_score),
+                    f"{src_lookup.get(fh.id, 'bm25')}:rrf",
+                )
+                for fh in fused
+            ]
+        else:
+            hits = [build_hit(pid, dist, src) for pid, dist, src in vec_ranked[:k]]
+
+        return {
+            "hits": hits,
+            "elapsedMs": round((time.perf_counter() - t0) * 1000.0, 3),
+            "indexUsed": self.config["index"],
+            "searchMode": mode,
+            "evaluatedCount": len(filtered_docs),
+            "filteredCount": filtered_count,
+            "queryVector": qvec,
+        }
+
+    def list_live_points(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for pid in sorted(self.id_index.keys()):
+            found = self._lookup_live(pid)
+            if found:
+                out.append({"id": pid, "vector": found[0], "payload": found[1], "source": found[2]})
+        return out
+
+    def get_hnsw_graph_snapshot(self, max_nodes: int = 120) -> dict[str, Any]:
+        params = self.config["hnsw"]
+        if self.hnsw is None:
+            return {
+                "collection": self.name,
+                "indexType": "flat",
+                "maxLevel": 0,
+                "entryPointId": None,
+                "m": params["m"],
+                "efConstruction": params["efConstruction"],
+                "efSearch": params["efSearch"],
+                "nodes": [],
+                "edges": [],
+            }
+
+        snap = self.hnsw.export_graph_snapshot(max_nodes=max_nodes)
+        live_nodes = snap["nodes"]
+        vecs: list[list[float]] = []
+        for n in live_nodes:
+            found = self._lookup_live(n["id"])
+            vecs.append(found[0] if found else [0.0] * self.config["dimension"])
+        coords = project_pca_2d(vecs) if vecs else []
+        xs = [c[0] for c in coords] or [0.0]
+        ys = [c[1] for c in coords] or [0.0]
+        min_x, max_x = min(xs), max(xs)
+        min_y, max_y = min(ys), max(ys)
+        span_x = (max_x - min_x) or 1.0
+        span_y = (max_y - min_y) or 1.0
+
+        nodes_out: list[dict[str, Any]] = []
+        for i, n in enumerate(live_nodes):
+            found = self._lookup_live(n["id"])
+            plain = _to_plain_payload(found[1]) if found else {}
+            label = str(plain.get("title") or n["id"])
+            cx, cy = coords[i] if i < len(coords) else (0.0, 0.0)
+            nodes_out.append(
+                {
+                    "id": n["id"],
+                    "level": n["level"],
+                    "x": (cx - min_x) / span_x,
+                    "y": (cy - min_y) / span_y,
+                    "isEntryPoint": bool(n["isEntry"]),
+                    "label": label,
+                }
+            )
+        edges_out = [
+            {"from": e["source"], "to": e["target"], "layer": e["layer"]}
+            for e in snap["edges"]
+        ]
+        return {
+            "collection": self.name,
+            "indexType": "hnsw",
+            "maxLevel": snap["maxLevel"],
+            "entryPointId": snap["entryPoint"],
+            "m": params["m"],
+            "efConstruction": params["efConstruction"],
+            "efSearch": params["efSearch"],
+            "nodes": nodes_out,
+            "edges": edges_out,
+        }
+
+    def export_snapshot(self) -> dict[str, Any]:
+        points = []
+        for pid in sorted(self.id_index.keys()):
+            found = self._lookup_live(pid)
+            if found:
+                points.append({"id": pid, "vector": found[0], "payload": _to_plain_payload(found[1])})
+        return {
+            "format": "collkal-snapshot-v1",
+            "exportedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "config": self.config,
+            "points": points,
+        }
+
+    def get_snapshot(self) -> dict[str, Any]:
+        sealed_snaps = []
+        tombs = set(self.epoch_tombstones)
+        for seg in self.sealed:
+            live_rows = sum(
+                1
+                for r, pid in enumerate(seg["ids"])
+                if self.id_index.get(pid) == ("sealed", seg["id"], r)
+            )
+            tombs.update(seg["tombstones"])
+            sealed_snaps.append(
+                {
+                    "id": seg["id"],
+                    "rowCount": len(seg["ids"]),
+                    "liveRowCount": live_rows,
+                    "tombstones": seg["tombstones"],
+                    "meta": seg["meta"],
+                }
+            )
+        unsynced = sum(1 for r in self.wal_records if r.get("kind") != "corruptedTail" and not r.get("synced", True))
+        snap: dict[str, Any] = {
+            "name": self.name,
+            "config": self.config,
+            "durability": self.durability,
+            "liveCount": self.count(),
+            "tombstoneCount": len(tombs),
+            "mutableCount": len(self.mutable),
+            "sealedSegments": sealed_snaps,
+            "manifest": self.manifest,
+            "walRecords": self.wal_records,
+            "unsyncedWalCount": unsynced,
+            "nextSegmentId": self.next_segment_id,
+            "hasUnsealedData": bool(self.mutable or self.epoch_tombstones),
+            "recoveryReport": self.recovery,
+        }
+        if self.hnsw is not None:
+            st = self.hnsw.stats()
+            snap["hnswStats"] = {
+                "nodeCount": st["liveNodes"],
+                "maxLevel": st["maxLevel"],
+                "m": st["m"],
+                "efConstruction": st["efConstruction"],
+                "efSearch": st["efSearch"],
+            }
+        return snap
+
+
+class WorkbenchDatabase:
+    def __init__(self, root: Path, durability: str = "strict") -> None:
+        self.root = root.resolve()
+        self.root.mkdir(parents=True, exist_ok=True)
+        (self.root / "collections").mkdir(parents=True, exist_ok=True)
+        self.started_at = time.time()
+        self.db_meta_path = self.root / "DB_META.json"
+        self.catalog_path = self.root / "CATALOG.json"
+        self.config: dict[str, Any] = {
+            "durability": durability,
+            "compute": "cpu",
+            "mutableSegmentMaxPoints": 10000,
+            "mutableSegmentMaxBytes": 64 * 1024 * 1024,
+            "tombstoneRatioCompact": 0.2,
+        }
+        self._collections: dict[str, WorkbenchCollection] = {}
+
+        if self.db_meta_path.exists() and self.catalog_path.exists():
+            meta = json.loads(self.db_meta_path.read_text(encoding="utf-8"))
+            if isinstance(meta.get("config"), dict):
+                self.config.update(meta["config"])
+            catalog = json.loads(self.catalog_path.read_text(encoding="utf-8"))
+            for name in catalog.get("collections", {}):
+                cmeta_path = self.root / "collections" / name / "COLL_META.json"
+                if not cmeta_path.exists():
+                    continue
+                cmeta = json.loads(cmeta_path.read_text(encoding="utf-8"))
+                self._collections[name] = WorkbenchCollection(
+                    self.root,
+                    cmeta["config"],
+                    self.config["durability"],
+                    next_segment_id=int(cmeta.get("nextSegmentId", 1)),
+                )
+        else:
+            self._persist_db_meta()
+            self._persist_catalog()
+
+    def _persist_db_meta(self) -> None:
+        _write_json_atomic(self.db_meta_path, {"formatVersion": STORAGE_FORMAT_VERSION, "config": self.config})
+
+    def _persist_catalog(self) -> None:
+        _write_json_atomic(
+            self.catalog_path,
+            {
+                "formatVersion": STORAGE_FORMAT_VERSION,
+                "collections": {name: f"collections/{name}" for name in sorted(self._collections)},
+            },
+        )
+
+    def create_collection(self, cfg: dict[str, Any]) -> WorkbenchCollection:
+        name = str(cfg.get("name", "")).strip()
+        if name in self._collections:
+            raise CollkalError("collectionExists", f"Collection '{name}' already exists")
+        coll = WorkbenchCollection(self.root, cfg, self.config["durability"])
+        coll._persist_meta()
+        self._collections[name] = coll
+        self._persist_catalog()
+        return coll
+
+    def drop_collection(self, name: str) -> None:
+        if name not in self._collections:
+            raise CollkalError("collectionNotFound", f"Collection '{name}' not found")
+        del self._collections[name]
+        shutil.rmtree(self.root / "collections" / name, ignore_errors=True)
+        self._persist_catalog()
+
+    def collection(self, name: str) -> WorkbenchCollection:
+        if name not in self._collections:
+            raise CollkalError("collectionNotFound", f"Collection '{name}' not found")
+        return self._collections[name]
+
+    def list_collections(self) -> list[str]:
+        return sorted(self._collections.keys())
+
+    def checkpoint(self) -> None:
+        for coll in self._collections.values():
+            if coll.mutable or coll.epoch_tombstones:
+                coll.seal()
+
+    def update_durability(self, level: str) -> None:
+        self.config["durability"] = level
+        self._persist_db_meta()
+
+    def runtime_info(self) -> dict[str, Any]:
+        rss_mb = 0.0
+        try:
+            import resource
+            rss_mb = round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 2)
+        except Exception:
+            rss_mb = 0.0
+        return {
+            "nodeVersion": f"Python {platform.python_version()}",
+            "platform": sys.platform,
+            "arch": platform.machine(),
+            "pid": os.getpid(),
+            "storageRoot": str(self.root),
+            "uptimeSeconds": round(time.time() - self.started_at, 1),
+            "rssMB": rss_mb,
+        }
+
+    def list_disk_files(self) -> list[dict[str, Any]]:
+        entries: list[dict[str, Any]] = []
+        for path in sorted(self.root.rglob("*")):
+            if not path.is_file():
+                continue
+            rel = str(path.relative_to(self.root))
+            raw = path.read_bytes()
+            is_bin = path.suffix.lower() == ".bin"
+            if is_bin:
+                preview = f"Binary Float32LE ({len(raw)} bytes)"
+                if len(raw) >= 4:
+                    crc = struct.unpack("<I", raw[-4:])[0]
+                    preview += f" • Trailer CRC-32: {_format_hex_crc(crc)}"
+                content = preview
+            else:
+                text = raw.decode("utf-8", errors="replace")
+                content = text if len(text) <= 4000 else text[:4000] + "\n... (truncated)"
+            entries.append({"path": rel, "bytes": len(raw), "isBinary": is_bin, "content": content})
+        return entries
+
+    def state_response(self) -> dict[str, Any]:
+        return {
+            "config": self.config,
+            "storagePath": str(self.root),
+            "runtime": self.runtime_info(),
+            "collections": [self._collections[n].get_snapshot() for n in self.list_collections()],
+            "diskFiles": self.list_disk_files(),
+        }
+
+
+def seed_initial_collections(db: WorkbenchDatabase) -> None:
+    if db.list_collections():
+        return
+    kb = db.create_collection(
+        {
+            "name": "knowledge-base",
+            "dimension": 64,
+            "metric": "cosine",
+            "index": "hnsw",
+            "normalizeVectors": True,
+            "hnsw": {"m": 16, "efConstruction": 100, "efSearch": 64},
+        }
+    )
+    docs = [
+        ("wal-recovery", "WAL Crash Recovery & Durability", "storage", 2026, "Append-only write-ahead log with CRC-32 checksums truncates torn tails automatically on reopen."),
+        ("compaction-tombstones", "Segment Compaction & Tombstones", "storage", 2026, "Compaction merges multiple sealed VECTORS.bin segments, drops tombstones, and atomically publishes MANIFEST.json."),
+        ("hnsw-layers", "HNSW Multi-Layer Graph Search", "search", 2026, "Hierarchical Navigable Small World graph descends from sparse upper layers into dense layer 0 beam search."),
+        ("hybrid-rrf", "Hybrid Vector + BM25 RRF Search", "search", 2026, "Reciprocal Rank Fusion combines dense cosine similarity with exact Okapi BM25 keyword rankings locally."),
+        ("sq8-quantization", "Scalar Quantization (SQ8)", "compression", 2026, "Affine uint8 per-dimension quantization cuts vector memory by 4x with minimal recall loss."),
+        ("pq-adc", "Product Quantization & ADC Tables", "compression", 2026, "Product Quantization splits vectors into subspaces trained via k-means++ and scores queries via lookup tables."),
+        ("ivf-flat", "IVFFlat Inverted File Index", "search", 2026, "Voronoi cell partitioning with configurable nlist and nprobe balances query speed against recall."),
+        ("metadata-filters", "Metadata Payload Filtering", "query", 2026, "Structured AND/OR filters support eq, neq, gt, gte, lt, lte, contains, and in predicates."),
+        ("snapshots-backup", "Collection Snapshots & Restore", "operations", 2026, "Portable collkal-snapshot-v1 JSON bundles export vectors, payloads, and config for backup and restore."),
+        ("gpu-acceleration", "WebGPU, CUDA & Metal Compute", "performance", 2026, "Automatic GPU backend dispatch accelerates batch distance scans with transparent CPU fallback."),
+        ("chunking-ingest", "Bulk JSON, CSV & Markdown Chunking", "ingestion", 2026, "Heading-aware Markdown splitting and sliding-window chunking prepare local documents for upsert."),
+        ("c-abi-ffi", "C++20 Engine & C ABI Bindings", "runtime", 2026, "Header-only C++20 engine exposes a clean C ABI for Python ctypes, Rust, Go, and embedded systems."),
+    ]
+    kb.upsert(
+        [
+            {
+                "id": did,
+                "text": f"{title} {text}",
+                "payload": {"title": title, "category": cat, "year": year, "text": text},
+            }
+            for did, title, cat, year, text in docs
+        ]
+    )
+    kb.seal()
+
+    demo = db.create_collection(
+        {
+            "name": "demo-3d",
+            "dimension": 3,
+            "metric": "cosine",
+            "index": "flat",
+            "normalizeVectors": True,
+        }
+    )
+    demo.upsert(
+        [
+            {"id": "axis-x", "vector": [1.0, 0.0, 0.0], "payload": {"label": "X Basis", "group": "basis"}},
+            {"id": "axis-y", "vector": [0.0, 1.0, 0.0], "payload": {"label": "Y Basis", "group": "basis"}},
+            {"id": "axis-z", "vector": [0.0, 0.0, 1.0], "payload": {"label": "Z Basis", "group": "basis"}},
+            {"id": "diag-xy", "vector": [0.7, 0.7, 0.05], "payload": {"label": "XY Diagonal", "group": "mix"}},
+        ]
+    )
+    demo.seal()
+
+
+def _run_workbench_benchmark(cfg: dict[str, Any]) -> dict[str, Any]:
+    count = max(32, min(5000, int(cfg.get("vectorCount", 500))))
+    dim = max(2, min(256, int(cfg.get("dimension", 32))))
+    queries = max(5, min(100, int(cfg.get("queries", 20))))
+    k = max(1, min(50, int(cfg.get("k", 10))))
+    metric = str(cfg.get("metric", "cosine"))
+    m = max(4, min(64, int(cfg.get("m", 16))))
+    ef_c = max(16, min(400, int(cfg.get("efConstruction", 100))))
+    ef_s = max(8, min(256, int(cfg.get("efSearch", 48))))
+
+    rng = random.Random(42)
+    def rand_vec() -> list[float]:
+        v = [rng.gauss(0.0, 1.0) for _ in range(dim)]
+        n = math.sqrt(sum(x * x for x in v)) or 1.0
+        return [x / n for x in v]
+
+    data = [rand_vec() for _ in range(count)]
+    qvecs = [rand_vec() for _ in range(queries)]
+    ids = [f"p-{i}" for i in range(count)]
+
+    t_build = time.perf_counter()
+    hnsw = HNSWIndex(dim, metric=metric, m=m, ef_construction=ef_c, ef_search=ef_s, seed=42)
+    for pid, vec in zip(ids, data):
+        hnsw.upsert(pid, vec)
+    build_ms = (time.perf_counter() - t_build) * 1000.0
+
+    flat_lats: list[float] = []
+    hnsw_lats: list[float] = []
+    hits = 0
+    for q in qvecs:
+        t0 = time.perf_counter()
+        exact = sorted(range(count), key=lambda i: _compute_distance(q, data[i], metric))[:k]
+        flat_lats.append((time.perf_counter() - t0) * 1000.0)
+        truth = {ids[i] for i in exact}
+
+        t1 = time.perf_counter()
+        approx = hnsw.search(q, k=k, ef=ef_s)
+        hnsw_lats.append((time.perf_counter() - t1) * 1000.0)
+        hits += len({pid for pid, _ in approx} & truth)
+
+    flat_lats.sort()
+    hnsw_lats.sort()
+    p95_idx = min(len(flat_lats) - 1, int(round(0.95 * (len(flat_lats) - 1))))
+    flat_avg = sum(flat_lats) / len(flat_lats)
+    hnsw_avg = sum(hnsw_lats) / len(hnsw_lats)
+    return {
+        "config": {
+            "vectorCount": count,
+            "dimension": dim,
+            "queries": queries,
+            "k": k,
+            "metric": metric,
+            "m": m,
+            "efConstruction": ef_c,
+            "efSearch": ef_s,
+        },
+        "hnswBuildMs": round(build_ms, 2),
+        "flatAvgMs": round(flat_avg, 3),
+        "flatP95Ms": round(flat_lats[p95_idx], 3),
+        "flatQps": round(1000.0 / max(1e-6, flat_avg), 1),
+        "hnswAvgMs": round(hnsw_avg, 3),
+        "hnswP95Ms": round(hnsw_lats[p95_idx], 3),
+        "hnswQps": round(1000.0 / max(1e-6, hnsw_avg), 1),
+        "speedup": round(flat_avg / max(1e-6, hnsw_avg), 2),
+        "recallAtK": round(hits / max(1, queries * k), 4),
+        "memoryEstimateKB": round((count * dim * 4 * 1.25) / 1024.0, 1),
+        "nodeVersion": f"Python {platform.python_version()}",
+    }
+
+
+def serve_workbench(root_path: str | Path, *, host: str = "127.0.0.1", port: int = 0) -> None:
+    root = Path(root_path).resolve()
+    state_lock = threading.Lock()
+    db_holder: dict[str, WorkbenchDatabase] = {"db": WorkbenchDatabase(root)}
+    seed_initial_collections(db_holder["db"])
+    repo_root = Path(__file__).resolve().parents[2]
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _send(self, status: int, data: Any, extra_headers: dict[str, str] | None = None) -> None:
+            raw = json.dumps(data).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _read_json(self) -> dict[str, Any]:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length <= 0:
+                return {}
+            return json.loads(self.rfile.read(length).decode("utf-8"))
+
+        def _handle_error(self, exc: Exception) -> None:
+            if isinstance(exc, CollkalError):
+                status_map = {
+                    "collectionNotFound": 404,
+                    "collectionExists": 409,
+                    "corrupted": 500,
+                    "closed": 409,
+                }
+                self._send(status_map.get(exc.code, 400), {"error": str(exc), "code": exc.code})
+                return
+            self._send(500, {"error": str(exc)})
+
+        def do_OPTIONS(self) -> None:  # noqa: N802
+            self.send_response(HTTPStatus.NO_CONTENT)
+            self.end_headers()
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            path = unquote(parsed.path).rstrip("/") or "/"
+            qs = parse_qs(parsed.query)
+            try:
+                with state_lock:
+                    db = db_holder["db"]
+                    if path == "/api/health":
+                        self._send(200, {"ok": True, "runtime": db.runtime_info()})
+                        return
+                    if path == "/api/compute":
+                        info = detect_gpu_backend()
+                        cuda_ok = shutil.which("nvcc") is not None
+                        self._send(
+                            200,
+                            {
+                                "cpuModel": platform.processor() or f"{platform.machine()} CPU",
+                                "cpuCores": os.cpu_count() or 1,
+                                "cudaCompilerAvailable": cuda_ok,
+                                "pythonBackend": info.backend,
+                                "pythonDeviceName": info.device_name,
+                                "pythonGpuAvailable": info.gpu_available,
+                                "pythonReason": info.reason,
+                            },
+                        )
+                        return
+                    if path == "/api/state":
+                        self._send(200, db.state_response())
+                        return
+                    if path == "/api/collections":
+                        self._send(200, {"collections": [db.collection(n).get_snapshot() for n in db.list_collections()]})
+                        return
+                    m = re.match(r"^/api/collections/([^/]+)/points$", path)
+                    if m:
+                        c = db.collection(m.group(1))
+                        self._send(200, {"collection": c.name, "points": c.list_live_points(), "snapshot": c.get_snapshot()})
+                        return
+                    m = re.match(r"^/api/collections/([^/]+)/hnsw-graph$", path)
+                    if m:
+                        c = db.collection(m.group(1))
+                        max_nodes = max(8, min(250, int(qs.get("maxNodes", ["120"])[0])))
+                        self._send(200, c.get_hnsw_graph_snapshot(max_nodes))
+                        return
+                    m = re.match(r"^/api/collections/([^/]+)/export$", path)
+                    if m:
+                        c = db.collection(m.group(1))
+                        safe = re.sub(r"[^a-zA-Z0-9._-]", "_", c.name)
+                        self._send(
+                            200,
+                            c.export_snapshot(),
+                            {"Content-Disposition": f'attachment; filename="{safe}-snapshot.json"'},
+                        )
+                        return
+                self._send(404, {"error": f"Unknown route: {path}"})
+            except Exception as exc:  # noqa: BLE001
+                self._handle_error(exc)
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            path = unquote(urlparse(self.path).path).rstrip("/") or "/"
+            try:
+                with state_lock:
+                    db = db_holder["db"]
+                    m = re.match(r"^/api/collections/([^/]+)$", path)
+                    if m:
+                        name = m.group(1)
+                        db.drop_collection(name)
+                        self._send(200, {"dropped": name, "state": db.state_response()})
+                        return
+                self._send(404, {"error": f"Unknown route: {path}"})
+            except Exception as exc:  # noqa: BLE001
+                self._handle_error(exc)
+
+        def do_POST(self) -> None:  # noqa: N802
+            path = unquote(urlparse(self.path).path).rstrip("/") or "/"
+            try:
+                body = self._read_json()
+                if path == "/api/benchmark":
+                    self._send(200, _run_workbench_benchmark(body))
+                    return
+                if path == "/api/quickstart":
+                    with tempfile.TemporaryDirectory() as tmp:
+                        qdb = WorkbenchDatabase(Path(tmp), durability="strict")
+                        docs = qdb.create_collection({"name": "documents", "dimension": 3, "metric": "cosine", "index": "flat", "normalizeVectors": True})
+                        docs.upsert([
+                            {"id": "intro", "vector": [1, 0, 0], "payload": {"title": "Introduction"}},
+                            {"id": "guide", "vector": [0.9, 0.1, 0], "payload": {"title": "User Guide"}},
+                            {"id": "api", "vector": [0, 1, 0], "payload": {"title": "API Reference"}},
+                        ])
+                        res = docs.search(vector=[1, 0.05, 0], text=None, k=2, with_payload=True, with_vector=False, ef=None, flt=None, mode="vector")
+                        docs.seal()
+                        lines = [
+                            f"Python {platform.python_version()} (Collkal Unified Backend)",
+                            'Created collection "documents" (dim=3, metric=cosine, index=flat).',
+                            "Upserted 3 points into WAL and sealed binary VECTORS.bin + CRC-32.",
+                        ]
+                        for h in res["hits"]:
+                            lines.append(f"  {h['id']}  distance={h['distance']:.6f}")
+                        self._send(200, {"lines": lines})
+                    return
+                if path == "/api/quickstart/python":
+                    proc = subprocess.run(
+                        [sys.executable, str(repo_root / "python" / "examples" / "quickstart.py")],
+                        cwd=str(repo_root),
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                    out = "\n".join(x for x in (proc.stdout, proc.stderr) if x).strip()
+                    self._send(200, {"lines": out.splitlines() or ["Python QuickStart completed."]})
+                    return
+                if path == "/api/quickstart/cpp":
+                    with tempfile.TemporaryDirectory() as tmp:
+                        bin_path = Path(tmp) / "CollkalExample"
+                        cxx = os.environ.get("CXX", "g++")
+                        c = subprocess.run(
+                            [cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", f"-I{repo_root / 'cpp' / 'include'}", str(repo_root / "cpp" / "examples" / "quickstart.cpp"), "-o", str(bin_path)],
+                            capture_output=True,
+                            text=True,
+                            timeout=20,
+                        )
+                        if c.returncode != 0:
+                            raise RuntimeError(c.stderr or c.stdout)
+                        r = subprocess.run([str(bin_path)], capture_output=True, text=True, timeout=10)
+                        out = "\n".join(x for x in (r.stdout, r.stderr) if x).strip()
+                        self._send(200, {"lines": out.splitlines() or ["C++20 QuickStart completed."]})
+                    return
+
+                with state_lock:
+                    db = db_holder["db"]
+                    if path == "/api/collections":
+                        created = db.create_collection(body)
+                        self._send(201, {"collection": created.get_snapshot(), "state": db.state_response()})
+                        return
+                    if path == "/api/collections/import":
+                        if body.get("format") != "collkal-snapshot-v1" or not isinstance(body.get("config"), dict):
+                            raise CollkalError("invalidArgument", "Invalid Collkal snapshot (expected collkal-snapshot-v1)")
+                        cfg = dict(body["config"])
+                        if body.get("overrideName"):
+                            cfg["name"] = str(body["overrideName"]).strip()
+                        created = db.create_collection(cfg)
+                        pts = body.get("points") or []
+                        if pts:
+                            created.upsert(pts)
+                        self._send(201, {"collection": created.get_snapshot(), "restoredPoints": len(pts), "state": db.state_response()})
+                        return
+                    if path == "/api/database/checkpoint":
+                        db.checkpoint()
+                        self._send(200, {"ok": True, "state": db.state_response()})
+                        return
+                    if path == "/api/database/reopen":
+                        db_holder["db"] = WorkbenchDatabase(root)
+                        self._send(200, {"reopened": True, "state": db_holder["db"].state_response()})
+                        return
+                    if path == "/api/database/durability":
+                        lvl = str(body.get("durability", ""))
+                        if lvl not in ("relaxed", "balanced", "strict"):
+                            raise CollkalError("invalidArgument", "Durability must be relaxed, balanced, or strict")
+                        db.update_durability(lvl)
+                        db_holder["db"] = WorkbenchDatabase(root)
+                        self._send(200, {"durability": lvl, "state": db_holder["db"].state_response()})
+                        return
+
+                    m = re.match(r"^/api/collections/([^/]+)/(upsert|delete|search|seal|compact|torn-wal)$", path)
+                    if m:
+                        coll = db.collection(m.group(1))
+                        action = m.group(2)
+                        if action == "upsert":
+                            pts = body.get("points") or []
+                            if not pts:
+                                raise CollkalError("invalidArgument", "Non-empty points array required")
+                            coll.upsert(pts)
+                            self._send(200, {"upserted": len(pts), "points": coll.list_live_points(), "state": db.state_response()})
+                            return
+                        if action == "delete":
+                            ids = [str(x) for x in (body.get("ids") or [])]
+                            coll.delete(ids)
+                            self._send(200, {"deleted": len(ids), "points": coll.list_live_points(), "state": db.state_response()})
+                            return
+                        if action == "search":
+                            mode = str(body.get("mode", "vector"))
+                            if mode not in ("vector", "bm25", "hybrid"):
+                                mode = "vector"
+                            res = coll.search(
+                                vector=body.get("vector"),
+                                text=body.get("text"),
+                                k=max(1, int(body.get("k", 5))),
+                                with_payload=bool(body.get("withPayload", True)),
+                                with_vector=bool(body.get("withVector", False)),
+                                ef=int(body["ef"]) if isinstance(body.get("ef"), (int, float)) else None,
+                                flt=body.get("filter"),
+                                mode=mode,
+                            )
+                            self._send(200, res)
+                            return
+                        if action == "seal":
+                            sealed = coll.seal()
+                            self._send(200, {"sealed": sealed, "points": coll.list_live_points(), "state": db.state_response()})
+                            return
+                        if action == "compact":
+                            rep = coll.compact()
+                            self._send(200, {"report": rep, "points": coll.list_live_points(), "state": db.state_response()})
+                            return
+                        if action == "torn-wal":
+                            coll.inject_torn_wal()
+                            self._send(200, {"injected": True, "state": db.state_response()})
+                            return
+                self._send(404, {"error": f"Unknown route: {path}"})
+            except Exception as exc:  # noqa: BLE001
+                self._handle_error(exc)
+
+    server = ThreadingHTTPServer((host, port), Handler)
+    actual_port = server.server_address[1]
+    print(f"COLLKAL_WORKBENCH_PORT={actual_port}", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()

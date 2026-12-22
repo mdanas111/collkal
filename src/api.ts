@@ -2,13 +2,17 @@ import {
   BenchmarkConfig,
   BenchmarkResult,
   CollectionConfig,
+  CollectionExportSnapshot,
   CollectionSnapshot,
   CompactionReport,
   DatabaseStateResponse,
   DurabilityLevel,
+  HnswGraphSnapshot,
   LivePointInspection,
   MetadataFilter,
+  SearchMode,
   SearchResponse,
+  ServerComputeCapabilities,
 } from './shared/types';
 
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
@@ -25,6 +29,8 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
 
 export const collkalApi = {
   getState: () => request<DatabaseStateResponse>('/api/state'),
+
+  getComputeCapabilities: () => request<ServerComputeCapabilities>('/api/compute'),
 
   createCollection: (config: CollectionConfig) =>
     request<{ collection: CollectionSnapshot; state: DatabaseStateResponse }>('/api/collections', {
@@ -69,6 +75,25 @@ export const collkalApi = {
       }
     ),
 
+  getHnswGraph: (name: string, maxNodes = 120) =>
+    request<HnswGraphSnapshot>(
+      `/api/collections/${encodeURIComponent(name)}/hnsw-graph?maxNodes=${encodeURIComponent(String(maxNodes))}`
+    ),
+
+  exportCollection: (name: string) =>
+    request<CollectionExportSnapshot>(
+      `/api/collections/${encodeURIComponent(name)}/export`
+    ),
+
+  importCollectionSnapshot: (snapshot: CollectionExportSnapshot, overrideName?: string) =>
+    request<{ collection: CollectionSnapshot; restoredPoints: number; state: DatabaseStateResponse }>(
+      '/api/collections/import',
+      {
+        method: 'POST',
+        body: JSON.stringify({ ...snapshot, overrideName }),
+      }
+    ),
+
   search: (
     name: string,
     body: {
@@ -79,6 +104,7 @@ export const collkalApi = {
       withVector?: boolean;
       ef?: number;
       filter?: MetadataFilter;
+      mode?: SearchMode;
     }
   ) =>
     request<SearchResponse & { queryVector: number[] }>(

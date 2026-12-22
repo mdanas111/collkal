@@ -11,7 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from collkal import CollkalDatabase, Point, embed_text
+from collkal import CollkalDatabase, Point, batch_distances, detect_gpu_backend, embed_text
 
 
 class CollkalPythonEngineTests(unittest.TestCase):
@@ -23,6 +23,27 @@ class CollkalPythonEngineTests(unittest.TestCase):
 
     def test_crc32_known_vector(self) -> None:
         self.assertEqual(zlib.crc32(b"123456789") & 0xFFFFFFFF, 0xCBF43926)
+
+    def test_gpu_backend_detection_and_batch_distances(self) -> None:
+        info = detect_gpu_backend()
+        self.assertIn(info.backend, {"cuda", "mps", "cupy", "numpy", "cpu"})
+        self.assertIsInstance(info.device_name, str)
+
+        query = [1.0, 0.0, 0.0]
+        vectors = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+
+        dists_cos, used = batch_distances(query, vectors, metric="cosine")
+        self.assertIn(used, {"cuda", "mps", "cupy", "numpy", "cpu"})
+        self.assertAlmostEqual(dists_cos[0], 0.0, places=5)
+        self.assertAlmostEqual(dists_cos[1], 1.0, places=5)
+
+        dists_l2, _ = batch_distances(query, vectors, metric="l2")
+        self.assertAlmostEqual(dists_l2[0], 0.0, places=5)
+        self.assertAlmostEqual(dists_l2[1], 2.0 ** 0.5, places=5)
+
+        dists_ip, _ = batch_distances(query, vectors, metric="innerProduct")
+        self.assertAlmostEqual(dists_ip[0], -1.0, places=5)
+        self.assertAlmostEqual(dists_ip[1], 0.0, places=5)
 
     def test_upsert_filtered_search_seal_compact_reopen(self) -> None:
         db = CollkalDatabase(self.root, durability="strict")

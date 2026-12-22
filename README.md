@@ -18,12 +18,14 @@ in **Python**, **C++**, and full-stack Node.js / TypeScript applications.
   sealed segment (`VECTORS.bin` / `IDS.bin` / `PAYLOAD.bin` / `TOMBSTONES.bin` +
   `SEGMENT_META.json`), atomically append it to `MANIFEST.json`, and reclaim the WAL
 - **Search & Compaction**: Search merges top-k across sealed segments + the mutable overlay
-  (last write wins; tombstones hide deleted sealed ids); `compact()` merges sealed segments and strips tombstones in Python and Node.js
+  (last write wins; tombstones hide deleted sealed ids); `compact()` merges sealed segments and strips tombstones in C++20, Python 3, and Node.js
 - **Recovery** on open: torn WAL tails are truncated; segment directories not listed
   in `MANIFEST.json` are ignored and removed; leftover `*.tmp` publish files are
   discarded; checksum failure on a listed segment file fails closed (`corrupted`)
-
-GPU acceleration is not available yet.
+- **GPU Acceleration** (optional, with automatic CPU fallback):
+  - **Browser WebGPU**: WGSL compute shaders (`src/engine/gpu.ts`) for `l2`, `l2Squared`, `innerProduct`, and `cosine` batch distance scans in the Benchmark workbench
+  - **C++20 CUDA**: Optional NVIDIA CUDA kernel (`cpp/src/cuda_distance.cu`, enable via `cmake -DCOLLKAL_ENABLE_CUDA=ON`) dispatched automatically from `collkal::Collection::search` for sealed segments
+  - **Python 3 GPU**: Lazy runtime detection (`python/collkal/gpu.py`) supporting **PyTorch CUDA**, **Apple Silicon Metal (MPS)**, **CuPy**, vectorized **NumPy CPU**, and pure-Python fallback
 
 ## Requirements
 
@@ -210,13 +212,16 @@ npm install
 npm run dev
 ```
 
+The workbench includes 100% local **hybrid vector + BM25 search (RRF)**, an **interactive HNSW graph & layer visualizer**, **bulk JSON/CSV/Markdown import with document chunking**, **collection snapshot export & restore**, **dark mode**, and a **mobile-responsive navigation drawer**.
+
 ## Notes
 
 | Topic | Behavior |
 | --- | --- |
-| Index types | `flat` is supported in C++20, Python 3, and Node.js; `hnsw` is supported in Python 3 and Node.js (C++20 uses `flat` and rejects `hnsw`). |
+| Index types | Both `flat` and `hnsw` are supported in C++20, Python 3, and Node.js (persisted in `COLL_META.json`). |
 | Distance | Always **smaller = closer** (inner product is negated for ranking). |
-| Filters | Metadata filters (`eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `contains`, `in` with `AND`/`OR`) are supported in Python 3 and Node.js. |
+| Filters | Metadata filters (`eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `contains`, `in` with `AND`/`OR`) are supported in C++20, Python 3, and Node.js. |
+| Compaction | `compact()` merges sealed segments and drops tombstones in C++20, Python 3, and Node.js. |
 | Path | `CollkalDatabase(root)` (Python) and `collkal::Database::open(root)` (C++) use that directory as the DB root for catalog meta. |
 | Import | Use `from collkal import CollkalDatabase, CollkalClient` in Python and `#include <collkal/collkal.hpp>` in C++20. |
 

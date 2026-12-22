@@ -11,11 +11,17 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <optional>
+#include <queue>
+#include <random>
 #include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
+
+#include <collkal/gpu.hpp>
 
 #if defined(__unix__) || defined(__APPLE__)
 #include <fcntl.h>
@@ -48,11 +54,42 @@ struct ScoredPoint {
     std::string source = "mutable";
 };
 
+enum class FilterOperator { Eq, Neq, Gt, Gte, Lt, Lte, Contains, In };
+enum class FilterCombinator { And, Or };
+
+struct FilterCondition {
+    std::string key;
+    FilterOperator op = FilterOperator::Eq;
+    std::string value;
+    std::vector<std::string> values;
+};
+
+struct MetadataFilter {
+    FilterCombinator combinator = FilterCombinator::And;
+    std::vector<FilterCondition> conditions;
+};
+
+struct HNSWParams {
+    std::size_t m = 16;
+    std::size_t ef_construction = 200;
+    std::size_t ef_search = 64;
+};
+
+struct CompactionReport {
+    bool compacted = false;
+    std::size_t removed_segments = 0;
+    std::size_t tombstones_dropped = 0;
+    std::size_t live_points = 0;
+    uint64_t new_segment_id = 0;
+};
+
 struct SearchRequest {
     std::vector<float> vector;
     std::size_t k = 5;
     bool with_payload = false;
     bool with_vector = false;
+    std::optional<std::size_t> ef = std::nullopt;
+    std::optional<MetadataFilter> filter = std::nullopt;
 };
 
 struct CollectionConfig {
@@ -61,11 +98,13 @@ struct CollectionConfig {
     DistanceMetric metric = DistanceMetric::Cosine;
     IndexConfig index = IndexConfig::Flat;
     bool normalize_vectors = false;
+    HNSWParams hnsw = {};
 };
 
 struct DatabaseConfig {
     DurabilityLevel durability = DurabilityLevel::Balanced;
     std::size_t mutable_segment_max_points = 10000;
+    ComputeBackend compute = ComputeBackend::Auto;
 };
 
 inline uint32_t crc32_bytes(const uint8_t* data, std::size_t len, uint32_t initial = 0) {
@@ -115,6 +154,16 @@ inline DurabilityLevel durability_from_string(const std::string& s) {
     if (s == "balanced") return DurabilityLevel::Balanced;
     if (s == "strict") return DurabilityLevel::Strict;
     return DurabilityLevel::Balanced;
+}
+
+inline std::string index_to_string(IndexConfig idx) {
+    return idx == IndexConfig::HNSW ? "hnsw" : "flat";
+}
+
+inline IndexConfig index_from_string(const std::string& s) {
+    if (s == "hnsw") return IndexConfig::HNSW;
+    if (s == "flat") return IndexConfig::Flat;
+    throw CollkalError("invalidArgument", "Unknown index config: " + s);
 }
 
 namespace detail {
@@ -295,6 +344,398 @@ inline std::map<std::string, std::string> decode_payload_line(const std::string&
     return out;
 }
 
+inline std::string to_lower_copy(std::string s) {
+    for (char& c : s) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return s;
+}
+
+inline bool try_parse_double(const std::string& s, double& out) {
+    if (s.empty()) return false;
+    char* end = nullptr;
+    const double val = std::strtod(s.c_str(), &end);
+    if (end == s.c_str() || *end != '\0' || !std::isfinite(val)) return false;
+    out = val;
+    return true;
+}
+
+inline bool matches_condition(
+    const std::map<std::string, std::string>& payload,
+    const FilterCondition& cond
+) {
+    auto it = payload.find(cond.key);
+    if (it == payload.end()) {
+        return cond.op == FilterOperator::Neq;
+    }
+    const std::string& val = it->second;
+    switch (cond.op) {
+        case FilterOperator::Eq:
+            return val == cond.value;
+        case FilterOperator::Neq:
+            return val != cond.value;
+        case FilterOperator::Gt:
+        case FilterOperator::Gte:
+        case FilterOperator::Lt:
+        case FilterOperator::Lte: {
+            double lhs = 0.0, rhs = 0.0;
+            if (try_parse_double(val, lhs) && try_parse_double(cond.value, rhs)) {
+                if (cond.op == FilterOperator::Gt) return lhs > rhs;
+                if (cond.op == FilterOperator::Gte) return lhs >= rhs;
+                if (cond.op == FilterOperator::Lt) return lhs < rhs;
+                return lhs <= rhs;
+            }
+            if (cond.op == FilterOperator::Gt) return val > cond.value;
+            if (cond.op == FilterOperator::Gte) return val >= cond.value;
+            if (cond.op == FilterOperator::Lt) return val < cond.value;
+            return val <= cond.value;
+        }
+        case FilterOperator::Contains:
+            return to_lower_copy(val).find(to_lower_copy(cond.value)) != std::string::npos;
+        case FilterOperator::In:
+            if (cond.values.empty()) return val == cond.value;
+            return std::find(cond.values.begin(), cond.values.end(), val) != cond.values.end();
+    }
+    return false;
+}
+
+inline bool matches_filter(
+    const std::map<std::string, std::string>& payload,
+    const std::optional<MetadataFilter>& filter
+) {
+    if (!filter.has_value() || filter->conditions.empty()) return true;
+    if (filter->combinator == FilterCombinator::Or) {
+        for (const auto& cond : filter->conditions) {
+            if (matches_condition(payload, cond)) return true;
+        }
+        return false;
+    }
+    for (const auto& cond : filter->conditions) {
+        if (!matches_condition(payload, cond)) return false;
+    }
+    return true;
+}
+
+inline uint32_t write_segment_files(
+    const std::filesystem::path& seg_dir,
+    uint64_t seg_id,
+    std::size_t dimension,
+    const std::vector<std::string>& ids,
+    const std::vector<float>& flat_vectors,
+    const std::vector<std::map<std::string, std::string>>& payloads,
+    const std::vector<std::string>& tombstones
+) {
+    std::filesystem::create_directories(seg_dir);
+
+    // Serialize Float32LE byte-by-byte with IEEE CRC-32 trailer (avoids GCC 12 -Wstringop-overflow)
+    const std::size_t raw_bytes = flat_vectors.size() * sizeof(float);
+    std::vector<uint8_t> buf(raw_bytes + 4, 0);
+    for (std::size_t i = 0; i < flat_vectors.size(); ++i) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &flat_vectors[i], sizeof(uint32_t));
+        const std::size_t off = i * 4;
+        buf[off + 0] = static_cast<uint8_t>(bits & 0xFF);
+        buf[off + 1] = static_cast<uint8_t>((bits >> 8) & 0xFF);
+        buf[off + 2] = static_cast<uint8_t>((bits >> 16) & 0xFF);
+        buf[off + 3] = static_cast<uint8_t>((bits >> 24) & 0xFF);
+    }
+    const uint32_t vec_crc = crc32_bytes(buf.data(), raw_bytes);
+    buf[raw_bytes + 0] = static_cast<uint8_t>(vec_crc & 0xFF);
+    buf[raw_bytes + 1] = static_cast<uint8_t>((vec_crc >> 8) & 0xFF);
+    buf[raw_bytes + 2] = static_cast<uint8_t>((vec_crc >> 16) & 0xFF);
+    buf[raw_bytes + 3] = static_cast<uint8_t>((vec_crc >> 24) & 0xFF);
+
+    {
+        auto tmp = seg_dir / "VECTORS.bin.tmp";
+        std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+        if (!ofs) throw CollkalError("io", "Failed to open VECTORS.bin.tmp for write");
+        ofs.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+        ofs.flush();
+        fsync_path(tmp);
+        std::filesystem::rename(tmp, seg_dir / "VECTORS.bin");
+    }
+
+    std::ostringstream ids_os, pay_os, tomb_os;
+    for (const auto& id : ids) ids_os << id << "\n";
+    for (const auto& p : payloads) pay_os << encode_payload_line(p) << "\n";
+    for (const auto& t : tombstones) tomb_os << t << "\n";
+
+    write_text_atomic(seg_dir / "IDS.bin", ids_os.str());
+    write_text_atomic(seg_dir / "PAYLOAD.bin", pay_os.str());
+    write_text_atomic(seg_dir / "TOMBSTONES.bin", tomb_os.str());
+
+    std::ostringstream smeta;
+    smeta << "{\n"
+          << "  \"formatVersion\": 1,\n"
+          << "  \"segmentId\": " << seg_id << ",\n"
+          << "  \"dimension\": " << dimension << ",\n"
+          << "  \"rowCount\": " << ids.size() << ",\n"
+          << "  \"vectorsCrc32\": " << vec_crc << "\n"
+          << "}\n";
+    write_text_atomic(seg_dir / "SEGMENT_META.json", smeta.str());
+    return vec_crc;
+}
+
+class HNSWIndex {
+public:
+    HNSWIndex(std::size_t dimension, DistanceMetric metric, HNSWParams params = {})
+        : dim_(dimension),
+          metric_(metric),
+          m_(std::max<std::size_t>(2, params.m)),
+          m_max0_(std::max<std::size_t>(4, params.m * 2)),
+          ef_construction_(std::max<std::size_t>(16, params.ef_construction)),
+          ef_search_(std::max<std::size_t>(8, params.ef_search)),
+          level_mult_(1.0 / std::log(static_cast<double>(std::max<std::size_t>(2, params.m)))),
+          rng_(42u) {}
+
+    void clear() {
+        nodes_.clear();
+        id_to_slot_.clear();
+        entry_point_.reset();
+        max_level_ = -1;
+    }
+
+    void upsert(const std::string& id, const std::vector<float>& vec) {
+        if (vec.size() != dim_) {
+            throw CollkalError("invalidDimension", "HNSW vector dimension mismatch");
+        }
+        auto existing = id_to_slot_.find(id);
+        if (existing != id_to_slot_.end()) {
+            nodes_[existing->second].deleted = true;
+            id_to_slot_.erase(existing);
+        }
+
+        const int level = sample_level();
+        const uint32_t slot = static_cast<uint32_t>(nodes_.size());
+        Node node;
+        node.id = id;
+        node.vector = vec;
+        node.level = level;
+        node.deleted = false;
+        node.neighbors.resize(static_cast<std::size_t>(level) + 1);
+        nodes_.push_back(std::move(node));
+        id_to_slot_[id] = slot;
+
+        if (!entry_point_.has_value()) {
+            entry_point_ = slot;
+            max_level_ = level;
+            return;
+        }
+
+        uint32_t curr = *entry_point_;
+        float curr_dist = compute_distance(vec, nodes_[curr].vector.data(), dim_, metric_);
+
+        for (int lc = max_level_; lc > level; --lc) {
+            greedy_descend(vec, curr, curr_dist, lc);
+        }
+
+        const int top_connect = std::min(level, max_level_);
+        for (int lc = top_connect; lc >= 0; --lc) {
+            auto candidates = search_layer(vec, curr, ef_construction_, lc);
+            const std::size_t max_deg = (lc == 0) ? m_max0_ : m_;
+            std::vector<uint32_t> selected;
+            selected.reserve(std::min(max_deg, candidates.size()));
+            for (const auto& [dist, cand_slot] : candidates) {
+                (void)dist;
+                if (cand_slot == slot) continue;
+                selected.push_back(cand_slot);
+                if (selected.size() >= max_deg) break;
+            }
+            nodes_[slot].neighbors[static_cast<std::size_t>(lc)] = selected;
+
+            for (uint32_t nb : selected) {
+                auto& nb_links = nodes_[nb].neighbors[static_cast<std::size_t>(lc)];
+                if (std::find(nb_links.begin(), nb_links.end(), slot) == nb_links.end()) {
+                    nb_links.push_back(slot);
+                }
+                if (nb_links.size() > max_deg) {
+                    const std::vector<float>& nb_vec = nodes_[nb].vector;
+                    std::sort(nb_links.begin(), nb_links.end(), [&](uint32_t a, uint32_t b) {
+                        const float da = compute_distance(nb_vec, nodes_[a].vector.data(), dim_, metric_);
+                        const float db = compute_distance(nb_vec, nodes_[b].vector.data(), dim_, metric_);
+                        if (da != db) return da < db;
+                        return a < b;
+                    });
+                    nb_links.resize(max_deg);
+                }
+            }
+
+            if (!candidates.empty()) {
+                curr = candidates.front().second;
+            }
+        }
+
+        if (level > max_level_) {
+            entry_point_ = slot;
+            max_level_ = level;
+        }
+    }
+
+    void remove(const std::string& id) {
+        auto it = id_to_slot_.find(id);
+        if (it == id_to_slot_.end()) return;
+        nodes_[it->second].deleted = true;
+        id_to_slot_.erase(it);
+    }
+
+    template <typename FilterPred>
+    std::vector<std::pair<float, std::string>> search(
+        const std::vector<float>& query,
+        std::size_t k,
+        std::optional<std::size_t> ef_override,
+        bool has_filter,
+        FilterPred&& accept_id
+    ) const {
+        if (!entry_point_.has_value() || id_to_slot_.empty() || k == 0) return {};
+
+        uint32_t curr = *entry_point_;
+        float curr_dist = compute_distance(query, nodes_[curr].vector.data(), dim_, metric_);
+        for (int lc = max_level_; lc > 0; --lc) {
+            greedy_descend(query, curr, curr_dist, lc);
+        }
+
+        std::size_t ef = std::max(k, ef_override.value_or(ef_search_));
+        if (has_filter) {
+            ef = std::min(nodes_.size(), std::max(ef * 4, k * 8));
+        } else {
+            ef = std::min(nodes_.size(), ef);
+        }
+
+        auto layer0 = search_layer(query, curr, ef, 0);
+        std::vector<std::pair<float, std::string>> results;
+        results.reserve(k);
+        for (const auto& [dist, slot] : layer0) {
+            const auto& node = nodes_[slot];
+            if (node.deleted) continue;
+            if (has_filter && !accept_id(node.id)) continue;
+            results.emplace_back(dist, node.id);
+            if (results.size() >= k) break;
+        }
+
+        // If filtered HNSW beam search didn't collect enough matching points, fall back to exact live scan.
+        if (has_filter && results.size() < k) {
+            results.clear();
+            results.reserve(id_to_slot_.size());
+            for (const auto& [id, slot] : id_to_slot_) {
+                const auto& node = nodes_[slot];
+                if (node.deleted) continue;
+                if (!accept_id(id)) continue;
+                const float dist = compute_distance(query, node.vector.data(), dim_, metric_);
+                results.emplace_back(dist, id);
+            }
+            std::sort(results.begin(), results.end(), [](const auto& a, const auto& b) {
+                if (a.first != b.first) return a.first < b.first;
+                return a.second < b.second;
+            });
+            if (results.size() > k) results.resize(k);
+        }
+        return results;
+    }
+
+private:
+    struct Node {
+        std::string id;
+        std::vector<float> vector;
+        int level = 0;
+        bool deleted = false;
+        std::vector<std::vector<uint32_t>> neighbors;
+    };
+
+    using DistSlot = std::pair<float, uint32_t>;
+
+    std::size_t dim_;
+    DistanceMetric metric_;
+    std::size_t m_;
+    std::size_t m_max0_;
+    std::size_t ef_construction_;
+    std::size_t ef_search_;
+    double level_mult_;
+    std::mt19937_64 rng_;
+    std::vector<Node> nodes_;
+    std::unordered_map<std::string, uint32_t> id_to_slot_;
+    std::optional<uint32_t> entry_point_;
+    int max_level_ = -1;
+
+    int sample_level() {
+        std::uniform_real_distribution<double> dist(1e-9, 1.0);
+        const double r = dist(rng_);
+        return static_cast<int>(-std::log(r) * level_mult_);
+    }
+
+    void greedy_descend(const std::vector<float>& query, uint32_t& curr, float& curr_dist, int layer) const {
+        bool improved = true;
+        while (improved) {
+            improved = false;
+            if (static_cast<std::size_t>(layer) >= nodes_[curr].neighbors.size()) break;
+            for (uint32_t nb : nodes_[curr].neighbors[static_cast<std::size_t>(layer)]) {
+                const float d = compute_distance(query, nodes_[nb].vector.data(), dim_, metric_);
+                if (d < curr_dist) {
+                    curr_dist = d;
+                    curr = nb;
+                    improved = true;
+                }
+            }
+        }
+    }
+
+    std::vector<DistSlot> search_layer(
+        const std::vector<float>& query,
+        uint32_t entry,
+        std::size_t ef,
+        int layer
+    ) const {
+        std::vector<uint8_t> visited(nodes_.size(), 0);
+        auto min_cmp = [](const DistSlot& a, const DistSlot& b) {
+            if (a.first != b.first) return a.first > b.first;
+            return a.second > b.second;
+        };
+        auto max_cmp = [](const DistSlot& a, const DistSlot& b) {
+            if (a.first != b.first) return a.first < b.first;
+            return a.second < b.second;
+        };
+        std::priority_queue<DistSlot, std::vector<DistSlot>, decltype(min_cmp)> candidates(min_cmp);
+        std::priority_queue<DistSlot, std::vector<DistSlot>, decltype(max_cmp)> results(max_cmp);
+
+        const float entry_dist = compute_distance(query, nodes_[entry].vector.data(), dim_, metric_);
+        visited[entry] = 1;
+        candidates.emplace(entry_dist, entry);
+        results.emplace(entry_dist, entry);
+
+        while (!candidates.empty()) {
+            const auto [c_dist, c_slot] = candidates.top();
+            candidates.pop();
+            if (results.size() >= ef && c_dist > results.top().first) {
+                break;
+            }
+            if (static_cast<std::size_t>(layer) >= nodes_[c_slot].neighbors.size()) continue;
+            for (uint32_t nb : nodes_[c_slot].neighbors[static_cast<std::size_t>(layer)]) {
+                if (visited[nb]) continue;
+                visited[nb] = 1;
+                const float nb_dist = compute_distance(query, nodes_[nb].vector.data(), dim_, metric_);
+                if (results.size() < ef || nb_dist < results.top().first) {
+                    candidates.emplace(nb_dist, nb);
+                    results.emplace(nb_dist, nb);
+                    if (results.size() > ef) {
+                        results.pop();
+                    }
+                }
+            }
+        }
+
+        std::vector<DistSlot> out;
+        out.reserve(results.size());
+        while (!results.empty()) {
+            out.push_back(results.top());
+            results.pop();
+        }
+        std::sort(out.begin(), out.end(), [](const DistSlot& a, const DistSlot& b) {
+            if (a.first != b.first) return a.first < b.first;
+            return a.second < b.second;
+        });
+        return out;
+    }
+};
+
 }  // namespace detail
 
 class Collection {
@@ -314,16 +755,18 @@ public:
         if (config_.dimension == 0) {
             throw CollkalError("invalidArgument", "Collection dimension must be >= 1");
         }
-        if (config_.index != IndexConfig::Flat) {
-            throw CollkalError("invalidArgument", "Only 'flat' index is supported in core C++ engine");
-        }
         coll_dir_ = root_ / "collections" / config_.name;
         wal_path_ = coll_dir_ / "wal" / "wal.log";
         manifest_path_ = coll_dir_ / "MANIFEST.json";
         meta_path_ = coll_dir_ / "COLL_META.json";
 
+        if (config_.index == IndexConfig::HNSW) {
+            hnsw_ = std::make_unique<detail::HNSWIndex>(config_.dimension, config_.metric, config_.hnsw);
+        }
+
         load_sealed();
         replay_wal();
+        if (hnsw_) rebuild_hnsw();
     }
 
     const CollectionConfig& config() const { return config_; }
@@ -342,6 +785,7 @@ public:
             mutable_[pt.id] = Entry{vec, pt.payload};
             id_index_[pt.id] = Location{false, 0, 0};
             epoch_tombstones_.erase(pt.id);
+            if (hnsw_) hnsw_->upsert(pt.id, vec);
             append_wal_upsert(pt.id, vec, pt.payload);
         }
         flush_wal(durability_ == DurabilityLevel::Strict);
@@ -355,6 +799,7 @@ public:
                 if (!it->second.is_sealed) mutable_.erase(id);
                 id_index_.erase(it);
             }
+            if (hnsw_) hnsw_->remove(id);
             for (const auto& seg : sealed_) {
                 if (std::find(seg.ids.begin(), seg.ids.end(), id) != seg.ids.end()) {
                     epoch_tombstones_.insert(id);
@@ -378,23 +823,78 @@ public:
         if (id_index_.empty()) return {};
 
         std::vector<float> query = config_.normalize_vectors ? detail::normalize_vec(req.vector) : req.vector;
+        const bool has_filter = req.filter.has_value() && !req.filter->conditions.empty();
+
+        if (hnsw_) {
+            auto hits = hnsw_->search(
+                query,
+                req.k,
+                req.ef,
+                has_filter,
+                [&](const std::string& id) {
+                    const auto* payload = lookup_payload(id);
+                    return payload != nullptr && detail::matches_filter(*payload, req.filter);
+                }
+            );
+            std::vector<ScoredPoint> out;
+            out.reserve(hits.size());
+            for (const auto& [dist, id] : hits) {
+                auto loc_it = id_index_.find(id);
+                if (loc_it == id_index_.end()) continue;
+                ScoredPoint sp;
+                sp.id = id;
+                sp.distance = dist;
+                sp.source = loc_it->second.is_sealed
+                    ? ("seg-" + std::to_string(loc_it->second.segment_id) + ":hnsw")
+                    : "mutable:hnsw";
+                if (req.with_payload) {
+                    if (const auto* payload = lookup_payload(id)) sp.payload = *payload;
+                }
+                if (req.with_vector) {
+                    sp.vector = lookup_vector(id);
+                }
+                out.push_back(std::move(sp));
+            }
+            return out;
+        }
+
         std::vector<ScoredPoint> candidates;
         candidates.reserve(id_index_.size());
 
+        const int metric_code = static_cast<int>(config_.metric);
         for (const auto& seg : sealed_) {
-            for (std::size_t row = 0; row < seg.ids.size(); ++row) {
+            const std::size_t row_count = seg.ids.size();
+            std::vector<float> gpu_dists;
+            bool used_gpu = false;
+            if (row_count >= 64) {
+                gpu_dists.resize(row_count);
+                used_gpu = gpu_batch_distances(
+                    query.data(),
+                    seg.vectors.data(),
+                    gpu_dists.data(),
+                    row_count,
+                    config_.dimension,
+                    metric_code
+                );
+            }
+            for (std::size_t row = 0; row < row_count; ++row) {
                 const auto& id = seg.ids[row];
                 auto it = id_index_.find(id);
                 if (it == id_index_.end() || !it->second.is_sealed ||
                     it->second.segment_id != seg.id || it->second.row != row) {
                     continue;
                 }
+                if (has_filter && !detail::matches_filter(seg.payloads[row], req.filter)) {
+                    continue;
+                }
                 const float* row_ptr = &seg.vectors[row * config_.dimension];
-                float dist = detail::compute_distance(query, row_ptr, config_.dimension, config_.metric);
+                float dist = used_gpu
+                    ? gpu_dists[row]
+                    : detail::compute_distance(query, row_ptr, config_.dimension, config_.metric);
                 ScoredPoint sp;
                 sp.id = id;
                 sp.distance = dist;
-                sp.source = "seg-" + std::to_string(seg.id);
+                sp.source = used_gpu ? ("seg-" + std::to_string(seg.id) + ":cuda") : ("seg-" + std::to_string(seg.id));
                 if (req.with_payload) sp.payload = seg.payloads[row];
                 if (req.with_vector) {
                     sp.vector.assign(row_ptr, row_ptr + config_.dimension);
@@ -406,6 +906,7 @@ public:
         for (const auto& [id, entry] : mutable_) {
             auto it = id_index_.find(id);
             if (it == id_index_.end() || it->second.is_sealed) continue;
+            if (has_filter && !detail::matches_filter(entry.payload, req.filter)) continue;
             float dist = detail::compute_distance(query, entry.vector.data(), config_.dimension, config_.metric);
             ScoredPoint sp;
             sp.id = id;
@@ -446,51 +947,16 @@ public:
             payloads.push_back(entry.payload);
         }
 
-        // Write VECTORS.bin (Float32LE) with 4-byte IEEE CRC-32 trailer
-        const std::size_t raw_bytes = flat_vectors.size() * sizeof(float);
-        std::vector<uint8_t> buf(raw_bytes + 4, 0);
-        for (std::size_t i = 0; i < flat_vectors.size(); ++i) {
-            uint32_t bits = 0;
-            std::memcpy(&bits, &flat_vectors[i], sizeof(uint32_t));
-            const std::size_t off = i * 4;
-            buf[off + 0] = static_cast<uint8_t>(bits & 0xFF);
-            buf[off + 1] = static_cast<uint8_t>((bits >> 8) & 0xFF);
-            buf[off + 2] = static_cast<uint8_t>((bits >> 16) & 0xFF);
-            buf[off + 3] = static_cast<uint8_t>((bits >> 24) & 0xFF);
-        }
-        uint32_t vec_crc = crc32_bytes(buf.data(), raw_bytes);
-        buf[raw_bytes + 0] = static_cast<uint8_t>(vec_crc & 0xFF);
-        buf[raw_bytes + 1] = static_cast<uint8_t>((vec_crc >> 8) & 0xFF);
-        buf[raw_bytes + 2] = static_cast<uint8_t>((vec_crc >> 16) & 0xFF);
-        buf[raw_bytes + 3] = static_cast<uint8_t>((vec_crc >> 24) & 0xFF);
-
-        {
-            auto tmp = seg_dir / "VECTORS.bin.tmp";
-            std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
-            ofs.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
-            ofs.flush();
-            detail::fsync_path(tmp);
-            std::filesystem::rename(tmp, seg_dir / "VECTORS.bin");
-        }
-
-        std::ostringstream ids_os, pay_os, tomb_os;
-        for (const auto& id : ids) ids_os << id << "\n";
-        for (const auto& p : payloads) pay_os << detail::encode_payload_line(p) << "\n";
-        for (const auto& t : epoch_tombstones_) tomb_os << t << "\n";
-
-        detail::write_text_atomic(seg_dir / "IDS.bin", ids_os.str());
-        detail::write_text_atomic(seg_dir / "PAYLOAD.bin", pay_os.str());
-        detail::write_text_atomic(seg_dir / "TOMBSTONES.bin", tomb_os.str());
-
-        std::ostringstream smeta;
-        smeta << "{\n"
-              << "  \"formatVersion\": 1,\n"
-              << "  \"segmentId\": " << seg_id << ",\n"
-              << "  \"dimension\": " << config_.dimension << ",\n"
-              << "  \"rowCount\": " << ids.size() << ",\n"
-              << "  \"vectorsCrc32\": " << vec_crc << "\n"
-              << "}\n";
-        detail::write_text_atomic(seg_dir / "SEGMENT_META.json", smeta.str());
+        std::vector<std::string> tombstones(epoch_tombstones_.begin(), epoch_tombstones_.end());
+        detail::write_segment_files(
+            seg_dir,
+            seg_id,
+            config_.dimension,
+            ids,
+            flat_vectors,
+            payloads,
+            tombstones
+        );
 
         manifest_seg_ids_.push_back(seg_id);
         manifest_generation_ += 1;
@@ -505,7 +971,7 @@ public:
         seg.ids = ids;
         seg.vectors = flat_vectors;
         seg.payloads = payloads;
-        seg.tombstones.assign(epoch_tombstones_.begin(), epoch_tombstones_.end());
+        seg.tombstones = std::move(tombstones);
         sealed_.push_back(std::move(seg));
 
         for (std::size_t r = 0; r < ids.size(); ++r) {
@@ -517,6 +983,102 @@ public:
         mutable_.clear();
         epoch_tombstones_.clear();
         return true;
+    }
+
+    CompactionReport compact() {
+        ensure_open();
+        CompactionReport report;
+        if (!mutable_.empty() || !epoch_tombstones_.empty()) {
+            seal();
+        }
+        if (sealed_.empty()) {
+            report.live_points = id_index_.size();
+            return report;
+        }
+
+        std::size_t total_rows = 0;
+        std::size_t total_tombstones = 0;
+        for (const auto& seg : sealed_) {
+            total_rows += seg.ids.size();
+            total_tombstones += seg.tombstones.size();
+        }
+        const std::size_t live_count = id_index_.size();
+        const std::size_t dead_rows = total_rows > live_count ? (total_rows - live_count) : 0;
+
+        if (sealed_.size() == 1 && dead_rows == 0 && total_tombstones == 0) {
+            report.live_points = live_count;
+            report.new_segment_id = sealed_.front().id;
+            return report;
+        }
+
+        const std::vector<uint64_t> old_seg_ids = manifest_seg_ids_;
+        std::vector<std::string> ids;
+        std::vector<float> flat_vectors;
+        std::vector<std::map<std::string, std::string>> payloads;
+        ids.reserve(live_count);
+        flat_vectors.reserve(live_count * config_.dimension);
+        payloads.reserve(live_count);
+
+        for (const auto& [id, loc] : id_index_) {
+            if (!loc.is_sealed) continue;
+            const auto* seg = find_sealed(loc.segment_id);
+            if (!seg || loc.row >= seg->ids.size()) continue;
+            const float* row_ptr = &seg->vectors[loc.row * config_.dimension];
+            ids.push_back(id);
+            flat_vectors.insert(flat_vectors.end(), row_ptr, row_ptr + config_.dimension);
+            payloads.push_back(seg->payloads[loc.row]);
+        }
+
+        const uint64_t new_seg_id = next_segment_id_++;
+        persist_meta();
+
+        std::ostringstream dir_ss;
+        dir_ss << "seg-" << std::setw(6) << std::setfill('0') << new_seg_id;
+        auto seg_dir = coll_dir_ / "segments" / dir_ss.str();
+
+        detail::write_segment_files(
+            seg_dir,
+            new_seg_id,
+            config_.dimension,
+            ids,
+            flat_vectors,
+            payloads,
+            {}
+        );
+
+        manifest_seg_ids_ = {new_seg_id};
+        manifest_generation_ += 1;
+        manifest_wal_epoch_ += 1;
+        persist_manifest();
+
+        for (uint64_t old_id : old_seg_ids) {
+            if (old_id == new_seg_id) continue;
+            std::ostringstream old_ss;
+            old_ss << "seg-" << std::setw(6) << std::setfill('0') << old_id;
+            std::error_code ec;
+            std::filesystem::remove_all(coll_dir_ / "segments" / old_ss.str(), ec);
+        }
+
+        SealedSegment compacted;
+        compacted.id = new_seg_id;
+        compacted.ids = std::move(ids);
+        compacted.vectors = std::move(flat_vectors);
+        compacted.payloads = std::move(payloads);
+
+        sealed_.clear();
+        id_index_.clear();
+        for (std::size_t r = 0; r < compacted.ids.size(); ++r) {
+            id_index_[compacted.ids[r]] = Location{true, new_seg_id, r};
+        }
+        sealed_.push_back(std::move(compacted));
+        if (hnsw_) rebuild_hnsw();
+
+        report.compacted = true;
+        report.removed_segments = old_seg_ids.size();
+        report.tombstones_dropped = dead_rows + total_tombstones;
+        report.live_points = id_index_.size();
+        report.new_segment_id = new_seg_id;
+        return report;
     }
 
     void checkpoint() {
@@ -541,8 +1103,11 @@ public:
            << "    \"name\": \"" << detail::json_escape(config_.name) << "\",\n"
            << "    \"dimension\": " << config_.dimension << ",\n"
            << "    \"metric\": \"" << metric_to_string(config_.metric) << "\",\n"
-           << "    \"index\": \"flat\",\n"
-           << "    \"normalizeVectors\": " << (config_.normalize_vectors ? "true" : "false") << "\n"
+           << "    \"index\": \"" << index_to_string(config_.index) << "\",\n"
+           << "    \"normalizeVectors\": " << (config_.normalize_vectors ? "true" : "false") << ",\n"
+           << "    \"hnswM\": " << config_.hnsw.m << ",\n"
+           << "    \"hnswEfConstruction\": " << config_.hnsw.ef_construction << ",\n"
+           << "    \"hnswEfSearch\": " << config_.hnsw.ef_search << "\n"
            << "  },\n"
            << "  \"nextSegmentId\": " << next_segment_id_ << "\n"
            << "}\n";
@@ -585,10 +1150,63 @@ private:
     std::map<std::string, Location> id_index_;
     std::set<std::string> epoch_tombstones_;
     std::vector<std::string> wal_lines_;
+    std::unique_ptr<detail::HNSWIndex> hnsw_;
     bool closed_ = false;
 
     void ensure_open() const {
         if (closed_) throw CollkalError("closed", "Collection is closed");
+    }
+
+    const SealedSegment* find_sealed(uint64_t seg_id) const {
+        for (const auto& seg : sealed_) {
+            if (seg.id == seg_id) return &seg;
+        }
+        return nullptr;
+    }
+
+    const std::map<std::string, std::string>* lookup_payload(const std::string& id) const {
+        auto it = id_index_.find(id);
+        if (it == id_index_.end()) return nullptr;
+        if (it->second.is_sealed) {
+            const auto* seg = find_sealed(it->second.segment_id);
+            if (!seg || it->second.row >= seg->payloads.size()) return nullptr;
+            return &seg->payloads[it->second.row];
+        }
+        auto mit = mutable_.find(id);
+        if (mit == mutable_.end()) return nullptr;
+        return &mit->second.payload;
+    }
+
+    std::vector<float> lookup_vector(const std::string& id) const {
+        auto it = id_index_.find(id);
+        if (it == id_index_.end()) return {};
+        if (it->second.is_sealed) {
+            const auto* seg = find_sealed(it->second.segment_id);
+            if (!seg || it->second.row >= seg->ids.size()) return {};
+            const float* ptr = &seg->vectors[it->second.row * config_.dimension];
+            return std::vector<float>(ptr, ptr + config_.dimension);
+        }
+        auto mit = mutable_.find(id);
+        if (mit == mutable_.end()) return {};
+        return mit->second.vector;
+    }
+
+    void rebuild_hnsw() {
+        if (!hnsw_) return;
+        hnsw_->clear();
+        for (const auto& [id, loc] : id_index_) {
+            if (loc.is_sealed) {
+                const auto* seg = find_sealed(loc.segment_id);
+                if (!seg || loc.row >= seg->ids.size()) continue;
+                const float* ptr = &seg->vectors[loc.row * config_.dimension];
+                hnsw_->upsert(id, std::vector<float>(ptr, ptr + config_.dimension));
+            } else {
+                auto mit = mutable_.find(id);
+                if (mit != mutable_.end()) {
+                    hnsw_->upsert(id, mit->second.vector);
+                }
+            }
+        }
     }
 
     void persist_manifest() const {
@@ -650,9 +1268,15 @@ private:
 
             SealedSegment seg;
             seg.id = seg_id;
-            seg.vectors.resize(row_count * config_.dimension);
-            if (data_bytes > 0) {
-                std::copy_n(buf.data(), data_bytes, reinterpret_cast<uint8_t*>(seg.vectors.data()));
+            const std::size_t float_count = row_count * config_.dimension;
+            seg.vectors.resize(float_count);
+            for (std::size_t i = 0; i < float_count; ++i) {
+                const std::size_t off = i * 4;
+                uint32_t bits = static_cast<uint32_t>(buf[off + 0]) |
+                                (static_cast<uint32_t>(buf[off + 1]) << 8) |
+                                (static_cast<uint32_t>(buf[off + 2]) << 16) |
+                                (static_cast<uint32_t>(buf[off + 3]) << 24);
+                std::memcpy(&seg.vectors[i], &bits, sizeof(float));
             }
 
             std::istringstream ids_ss(detail::read_text(seg_dir / "IDS.bin"));
@@ -787,7 +1411,11 @@ public:
                 ccfg.name = detail::extract_json_string(cmeta, "name");
                 ccfg.dimension = detail::extract_json_uint(cmeta, "dimension", 1);
                 ccfg.metric = metric_from_string(detail::extract_json_string(cmeta, "metric", "cosine"));
+                ccfg.index = index_from_string(detail::extract_json_string(cmeta, "index", "flat"));
                 ccfg.normalize_vectors = detail::extract_json_bool(cmeta, "normalizeVectors", false);
+                ccfg.hnsw.m = detail::extract_json_uint(cmeta, "hnswM", 16);
+                ccfg.hnsw.ef_construction = detail::extract_json_uint(cmeta, "hnswEfConstruction", 200);
+                ccfg.hnsw.ef_search = detail::extract_json_uint(cmeta, "hnswEfSearch", 64);
                 uint64_t next_seg = detail::extract_json_uint(cmeta, "nextSegmentId", 1);
                 db->collections_[ccfg.name] = std::make_shared<Collection>(path, ccfg, db->config_.durability, next_seg);
             }

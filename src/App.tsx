@@ -5,12 +5,16 @@ import {
   HardDrive,
   Layers,
   List,
+  Menu,
+  Moon,
   Plus,
   RotateCcw,
   Save,
   Search,
+  Sun,
   Terminal,
   Trash2,
+  X,
 } from 'lucide-react';
 import { collkalApi } from './api';
 import { ApiExplorerPanel } from './components/ApiExplorerPanel';
@@ -21,6 +25,7 @@ import { SearchPanel } from './components/SearchPanel';
 import { StoragePanel } from './components/StoragePanel';
 import {
   CollectionConfig,
+  CollectionExportSnapshot,
   CompactionReport,
   DatabaseStateResponse,
   DurabilityLevel,
@@ -40,6 +45,25 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState<{ kind: 'info' | 'error'; text: string } | null>(null);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [darkMode, setDarkMode] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    try {
+      return window.localStorage.getItem('collkal-theme') === 'dark';
+    } catch {
+      return false;
+    }
+  });
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    document.documentElement.classList.toggle('dark', darkMode);
+    try {
+      window.localStorage.setItem('collkal-theme', darkMode ? 'dark' : 'light');
+    } catch {
+      // Ignore storage restrictions
+    }
+  }, [darkMode]);
 
   const loadPointsFor = useCallback(async (name: string) => {
     if (!name) {
@@ -244,6 +268,57 @@ export default function App() {
     }
   };
 
+  const handleExportSnapshot = async () => {
+    if (!activeCollection) return;
+    setBusy(true);
+    try {
+      const snapshot = await collkalApi.exportCollection(activeCollection.name);
+      const blob = new Blob([JSON.stringify(snapshot, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `${activeCollection.name}-snapshot.json`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      setNotice({
+        kind: 'info',
+        text: `Exported snapshot for "${activeCollection.name}" (${snapshot.points.length} live point(s)).`,
+      });
+    } catch (err) {
+      setNotice({ kind: 'error', text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleImportSnapshot = async (file: File) => {
+    setBusy(true);
+    try {
+      const raw = JSON.parse(await file.text()) as CollectionExportSnapshot;
+      const existingNames = new Set(dbState?.collections.map((c) => c.name) ?? []);
+      const baseName = raw.config?.name || 'restored';
+      let targetName = baseName;
+      if (existingNames.has(targetName)) {
+        targetName = `${baseName}-restored-${Date.now().toString(36).slice(-4)}`;
+      }
+      const res = await collkalApi.importCollectionSnapshot(raw, targetName);
+      setDbState(res.state);
+      setSelectedName(res.collection.name);
+      await loadPointsFor(res.collection.name);
+      setVersion((v) => v + 1);
+      setNotice({
+        kind: 'info',
+        text: `Restored "${res.collection.name}" with ${res.restoredPoints} point(s) from snapshot.`,
+      });
+    } catch (err) {
+      setNotice({ kind: 'error', text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const navItems: Array<{ id: WorkspaceTab; label: string; icon: typeof Search }> = [
     { id: 'search', label: 'Search', icon: Search },
     { id: 'points', label: 'Points', icon: List },
@@ -254,15 +329,36 @@ export default function App() {
 
   return (
     <div className="min-h-screen flex bg-slate-50 text-slate-900">
-      {/* Left Sidebar */}
-      <aside className="w-64 shrink-0 bg-white border-r border-slate-200 flex flex-col">
-        <div className="h-14 px-5 flex items-center border-b border-slate-200">
+      {/* Mobile Drawer Backdrop */}
+      {mobileNavOpen && (
+        <div
+          className="fixed inset-0 z-30 bg-slate-950/50 lg:hidden"
+          onClick={() => setMobileNavOpen(false)}
+          aria-hidden="true"
+        />
+      )}
+
+      {/* Left Sidebar (fixed drawer on mobile, static on lg+) */}
+      <aside
+        className={`fixed inset-y-0 left-0 z-40 w-64 shrink-0 bg-white border-r border-slate-200 flex flex-col transform transition-transform duration-200 lg:static lg:translate-x-0 ${
+          mobileNavOpen ? 'translate-x-0' : '-translate-x-full'
+        }`}
+      >
+        <div className="h-14 px-5 flex items-center justify-between border-b border-slate-200">
           <div className="flex items-center gap-2.5">
             <DatabaseIcon className="w-4 h-4 text-blue-600 shrink-0" />
             <span className="font-display text-base font-bold tracking-tight text-slate-900 whitespace-nowrap">
               Collkal
             </span>
           </div>
+          <button
+            type="button"
+            onClick={() => setMobileNavOpen(false)}
+            className="lg:hidden p-1 text-slate-500 hover:text-slate-900"
+            aria-label="Close navigation"
+          >
+            <X className="w-4 h-4" />
+          </button>
         </div>
 
         <div className="p-3 border-b border-slate-200">
@@ -275,7 +371,10 @@ export default function App() {
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => setActiveTab(item.id)}
+                  onClick={() => {
+                    setActiveTab(item.id);
+                    setMobileNavOpen(false);
+                  }}
                   className={`w-full flex items-center gap-2.5 px-2.5 py-2 text-sm font-medium rounded-md transition-colors whitespace-nowrap ${
                     active
                       ? 'bg-blue-50 text-blue-700'
@@ -363,33 +462,50 @@ export default function App() {
 
       {/* Main Content */}
       <div className="flex-1 min-w-0 flex flex-col">
-        <header className="h-14 px-6 bg-white border-b border-slate-200 flex items-center justify-between gap-8 shrink-0">
+        <header className="h-14 px-4 sm:px-6 bg-white border-b border-slate-200 flex items-center justify-between gap-3 sm:gap-8 shrink-0">
           <div className="flex items-center gap-2 text-sm text-slate-500 min-w-0">
-            <span className="font-medium text-slate-900 whitespace-nowrap">Node.js Engine</span>
-            <span aria-hidden="true">/</span>
+            <button
+              type="button"
+              onClick={() => setMobileNavOpen(true)}
+              className="lg:hidden p-1.5 -ml-1 text-slate-600 hover:text-slate-900 rounded-md hover:bg-slate-100"
+              aria-label="Open navigation menu"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+            <span className="font-medium text-slate-900 whitespace-nowrap hidden sm:inline">Node.js Engine</span>
+            <span aria-hidden="true" className="hidden sm:inline">/</span>
             <span className="font-mono text-slate-700 truncate">
               {activeCollection ? activeCollection.name : 'No collection'}
             </span>
           </div>
 
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setDarkMode((prev) => !prev)}
+              className="inline-flex items-center justify-center p-2 text-slate-600 bg-white border border-slate-300 rounded-md hover:bg-slate-50 transition-colors shrink-0"
+              aria-label={darkMode ? 'Switch to light mode' : 'Switch to dark mode'}
+              title={darkMode ? 'Light mode' : 'Dark mode'}
+            >
+              {darkMode ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+            </button>
             <button
               type="button"
               disabled={busy}
               onClick={() => void handleCloseAndReopen()}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 px-2.5 sm:px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
             >
               <RotateCcw className="w-3.5 h-3.5" />
-              Close &amp; Reopen
+              <span className="hidden sm:inline">Close &amp; Reopen</span>
             </button>
             <button
               type="button"
               disabled={busy}
               onClick={() => void handleCheckpoint()}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-md hover:bg-slate-800 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 px-3 sm:px-4 py-2 text-xs font-medium text-white bg-slate-900 dark:bg-blue-600 rounded-md hover:bg-slate-800 dark:hover:bg-blue-700 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
             >
               <Save className="w-3.5 h-3.5" />
-              Checkpoint
+              <span className="hidden sm:inline">Checkpoint</span>
             </button>
           </div>
         </header>
@@ -510,6 +626,8 @@ export default function App() {
                   onInjectTornTail={() => void handleInjectTornTail()}
                   onReopen={() => void handleCloseAndReopen()}
                   onDurabilityChange={(lvl) => void handleDurabilityChange(lvl)}
+                  onExportSnapshot={() => void handleExportSnapshot()}
+                  onImportSnapshot={(file) => void handleImportSnapshot(file)}
                 />
               )}
             </>

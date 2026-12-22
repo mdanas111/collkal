@@ -6,7 +6,7 @@ export type IndexConfig = 'flat' | 'hnsw';
 
 export type DurabilityLevel = 'relaxed' | 'balanced' | 'strict';
 
-export type ComputeBackendPreference = 'auto' | 'cpu' | 'mlx';
+export type ComputeBackendPreference = 'auto' | 'cpu' | 'webgpu' | 'cuda' | 'mps' | 'mlx';
 
 export interface HNSWParams {
   m: number;
@@ -57,6 +57,8 @@ export interface ScoredPoint {
   source?: string;
 }
 
+export type SearchMode = 'vector' | 'bm25' | 'hybrid';
+
 export interface SearchRequest {
   vector: number[];
   k: number;
@@ -64,14 +66,55 @@ export interface SearchRequest {
   withVector?: boolean;
   ef?: number;
   filter?: MetadataFilter;
+  mode?: SearchMode;
+  textQuery?: string;
 }
 
 export interface SearchResponse {
   hits: ScoredPoint[];
   elapsedMs: number;
   indexUsed: IndexConfig;
+  searchMode?: SearchMode;
   evaluatedCount: number;
   filteredCount: number;
+}
+
+export interface HnswGraphNode {
+  id: PointID;
+  level: number;
+  x: number;
+  y: number;
+  isEntryPoint: boolean;
+  label: string;
+}
+
+export interface HnswGraphEdge {
+  from: PointID;
+  to: PointID;
+  layer: number;
+}
+
+export interface HnswGraphSnapshot {
+  collection: string;
+  indexType: IndexConfig;
+  maxLevel: number;
+  entryPointId: PointID | null;
+  m: number;
+  efConstruction: number;
+  efSearch: number;
+  nodes: HnswGraphNode[];
+  edges: HnswGraphEdge[];
+}
+
+export interface CollectionExportSnapshot {
+  format: 'collkal-snapshot-v1';
+  exportedAt: string;
+  config: CollectionConfig;
+  points: Array<{
+    id: PointID;
+    vector: number[];
+    payload: Record<string, unknown>;
+  }>;
 }
 
 export interface CollectionConfig {
@@ -254,6 +297,16 @@ export interface ServerRuntimeInfo {
   storageRoot: string;
   uptimeSeconds: number;
   rssMB: number;
+}
+
+export interface ServerComputeCapabilities {
+  cpuModel: string;
+  cpuCores: number;
+  cudaCompilerAvailable: boolean;
+  pythonBackend: string;
+  pythonDeviceName: string;
+  pythonGpuAvailable: boolean;
+  pythonReason: string;
 }
 
 export interface DatabaseStateResponse {

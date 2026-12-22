@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { AlertTriangle, FileText, HardDrive, Layers, Minimize2, RotateCcw } from 'lucide-react';
+import { ChangeEvent, useState } from 'react';
+import { AlertTriangle, Download, FileText, HardDrive, Layers, Minimize2, RotateCcw, Upload } from 'lucide-react';
 import { formatHexCrc32 } from '../engine/crc32';
 import {
   CollectionSnapshot,
@@ -21,6 +21,8 @@ interface StoragePanelProps {
   onInjectTornTail: () => void;
   onReopen: () => void;
   onDurabilityChange: (level: DurabilityLevel) => void;
+  onExportSnapshot: () => void;
+  onImportSnapshot: (file: File) => void;
 }
 
 export function StoragePanel({
@@ -35,7 +37,14 @@ export function StoragePanel({
   onInjectTornTail,
   onReopen,
   onDurabilityChange,
+  onExportSnapshot,
+  onImportSnapshot,
 }: StoragePanelProps) {
+  const handleSnapshotUpload = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (file) onImportSnapshot(file);
+    e.target.value = '';
+  };
   const [selectedFilePath, setSelectedFilePath] = useState<string>(
     diskFiles[0]?.path ?? 'DB_META.json'
   );
@@ -88,9 +97,28 @@ export function StoragePanel({
             </button>
             <button
               type="button"
+              onClick={onExportSnapshot}
+              disabled={busy}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-md hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Export JSON
+            </button>
+            <label className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-md hover:bg-slate-50 dark:hover:bg-slate-700 cursor-pointer whitespace-nowrap shrink-0">
+              <Upload className="w-3.5 h-3.5" />
+              Restore JSON
+              <input
+                type="file"
+                accept=".json"
+                className="hidden"
+                onChange={handleSnapshotUpload}
+              />
+            </label>
+            <button
+              type="button"
               onClick={onReopen}
               disabled={busy}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-md hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0"
             >
               <RotateCcw className="w-3.5 h-3.5" />
               Close &amp; Reopen

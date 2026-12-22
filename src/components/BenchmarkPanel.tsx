@@ -1,7 +1,13 @@
-import { FormEvent, useState } from 'react';
-import { Gauge } from 'lucide-react';
+import { FormEvent, useEffect, useState } from 'react';
+import { Cpu, Gauge, Zap } from 'lucide-react';
 import { collkalApi } from '../api';
-import { BenchmarkResult, DistanceMetric } from '../shared/types';
+import {
+  GpuBatchBenchmarkResult,
+  probeWebGPU,
+  runGpuBatchBenchmark,
+  WebGPUCapability,
+} from '../engine/gpu';
+import { BenchmarkResult, DistanceMetric, ServerComputeCapabilities } from '../shared/types';
 
 export function BenchmarkPanel() {
   const [vectorCount, setVectorCount] = useState('2000');
@@ -16,6 +22,38 @@ export function BenchmarkPanel() {
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [history, setHistory] = useState<BenchmarkResult[]>([]);
+
+  // GPU Acceleration state (real browser WebGPU + real server capabilities)
+  const [webgpu, setWebgpu] = useState<WebGPUCapability | null>(null);
+  const [serverCaps, setServerCaps] = useState<ServerComputeCapabilities | null>(null);
+  const [gpuCount, setGpuCount] = useState('25000');
+  const [gpuDim, setGpuDim] = useState('128');
+  const [gpuMetric, setGpuMetric] = useState<DistanceMetric>('cosine');
+  const [gpuRunning, setGpuRunning] = useState(false);
+  const [gpuResult, setGpuResult] = useState<GpuBatchBenchmarkResult | null>(null);
+
+  useEffect(() => {
+    void probeWebGPU().then(setWebgpu);
+    void collkalApi
+      .getComputeCapabilities()
+      .then(setServerCaps)
+      .catch(() => setServerCaps(null));
+  }, []);
+
+  const handleRunGpuBenchmark = async (e: FormEvent) => {
+    e.preventDefault();
+    setGpuRunning(true);
+    try {
+      const res = await runGpuBatchBenchmark({
+        vectorCount: Number.parseInt(gpuCount, 10) || 25000,
+        dimension: Number.parseInt(gpuDim, 10) || 128,
+        metric: gpuMetric,
+      });
+      setGpuResult(res);
+    } finally {
+      setGpuRunning(false);
+    }
+  };
 
   const latest = history[0] ?? null;
 
@@ -44,6 +82,183 @@ export function BenchmarkPanel() {
 
   return (
     <div className="space-y-6">
+      {/* GPU Acceleration & Compute Backends */}
+      <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
+              <Zap className="w-4 h-4 text-blue-600" />
+              GPU Acceleration (WebGPU, CUDA &amp; MPS)
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Real hardware probing for browser WebGPU WGSL compute shaders, C++20 CUDA kernels, and Python CUDA/MPS/NumPy backends with automatic CPU fallback.
+            </p>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="p-3.5 rounded-md border border-slate-200 bg-slate-50 space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-slate-800 flex items-center gap-1.5">
+                <Zap className="w-3.5 h-3.5 text-blue-600" />
+                Browser WebGPU (WGSL Shaders)
+              </span>
+              <span
+                className={`text-[11px] font-mono font-medium ${
+                  webgpu?.available ? 'text-emerald-700' : 'text-amber-700'
+                }`}
+              >
+                {webgpu === null ? 'probing...' : webgpu.available ? 'active' : 'cpu fallback'}
+              </span>
+            </div>
+            <div className="text-xs font-mono text-slate-700">
+              {webgpu ? `${webgpu.vendor} · ${webgpu.architecture}` : 'Checking navigator.gpu...'}
+            </div>
+            <div className="text-[11px] text-slate-500">
+              {webgpu?.available
+                ? `Max buffer: ${webgpu.maxBufferMB} MB · Storage binding: ${webgpu.maxStorageBindingMB} MB · Max workgroups: ${webgpu.maxWorkgroups.toLocaleString()}`
+                : webgpu?.reason ?? webgpu?.description ?? ''}
+            </div>
+          </div>
+
+          <div className="p-3.5 rounded-md border border-slate-200 bg-slate-50 space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-slate-800 flex items-center gap-1.5">
+                <Cpu className="w-3.5 h-3.5 text-slate-600" />
+                Server &amp; Native Backends (CUDA / Python)
+              </span>
+              <span
+                className={`text-[11px] font-mono font-medium ${
+                  serverCaps?.pythonGpuAvailable || serverCaps?.cudaCompilerAvailable
+                    ? 'text-emerald-700'
+                    : 'text-slate-600'
+                }`}
+              >
+                {serverCaps === null
+                  ? 'probing...'
+                  : serverCaps.pythonGpuAvailable
+                    ? serverCaps.pythonBackend
+                    : serverCaps.cudaCompilerAvailable
+                      ? 'cuda nvcc'
+                      : serverCaps.pythonBackend}
+              </span>
+            </div>
+            <div className="text-xs font-mono text-slate-700 truncate">
+              {serverCaps
+                ? `${serverCaps.cpuCores} cores · ${serverCaps.cpuModel}`
+                : 'Inspecting server compute runtime...'}
+            </div>
+            <div className="text-[11px] text-slate-500">
+              {serverCaps
+                ? `C++ CUDA (nvcc): ${serverCaps.cudaCompilerAvailable ? 'available' : 'not installed'} · Python: ${serverCaps.pythonDeviceName}`
+                : ''}
+            </div>
+          </div>
+        </div>
+
+        <form
+          onSubmit={handleRunGpuBenchmark}
+          className="pt-3 border-t border-slate-100 flex flex-wrap items-end gap-3"
+        >
+          <div>
+            <label htmlFor="gpu-count" className="block text-[11px] font-medium text-slate-600 mb-1">
+              Batch Vectors
+            </label>
+            <input
+              id="gpu-count"
+              type="number"
+              min={256}
+              max={200000}
+              value={gpuCount}
+              onChange={(e) => setGpuCount(e.target.value)}
+              className="w-28 px-2.5 py-1.5 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded-md"
+            />
+          </div>
+          <div>
+            <label htmlFor="gpu-dim" className="block text-[11px] font-medium text-slate-600 mb-1">
+              Dimension
+            </label>
+            <input
+              id="gpu-dim"
+              type="number"
+              min={4}
+              max={1024}
+              value={gpuDim}
+              onChange={(e) => setGpuDim(e.target.value)}
+              className="w-24 px-2.5 py-1.5 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded-md"
+            />
+          </div>
+          <div>
+            <label htmlFor="gpu-metric" className="block text-[11px] font-medium text-slate-600 mb-1">
+              Metric
+            </label>
+            <select
+              id="gpu-metric"
+              value={gpuMetric}
+              onChange={(e) => setGpuMetric(e.target.value as DistanceMetric)}
+              className="px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md"
+            >
+              <option value="cosine">cosine</option>
+              <option value="l2">l2</option>
+              <option value="l2Squared">l2Squared</option>
+              <option value="innerProduct">innerProduct</option>
+            </select>
+          </div>
+          <button
+            type="submit"
+            disabled={gpuRunning}
+            className="inline-flex items-center gap-2 px-4 py-1.5 text-xs font-medium text-white bg-slate-900 rounded-md hover:bg-slate-800 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+          >
+            <Zap className="w-3.5 h-3.5" />
+            {gpuRunning ? 'Running WGSL Shader...' : 'Run WebGPU vs CPU Scan'}
+          </button>
+        </form>
+
+        {gpuResult && (
+          <div className="pt-3 border-t border-slate-100 grid grid-cols-2 lg:grid-cols-4 gap-4 text-xs">
+            <div>
+              <div className="text-slate-500">Backend Executed</div>
+              <div className="font-mono font-semibold text-slate-900 mt-0.5">
+                {gpuResult.backendUsed}
+              </div>
+              <div className="text-[11px] text-slate-500 truncate">{gpuResult.adapterName}</div>
+            </div>
+            <div>
+              <div className="text-slate-500">GPU Total / CPU Exact</div>
+              <div className="font-mono font-semibold tabular-nums text-slate-900 mt-0.5">
+                {gpuResult.gpuTotalMs} ms / {gpuResult.cpuMs} ms
+              </div>
+              <div className="text-[11px] text-slate-500 font-mono tabular-nums">
+                upload={gpuResult.gpuUploadMs}ms · exec={gpuResult.gpuComputeAndReadMs}ms
+              </div>
+            </div>
+            <div>
+              <div className="text-slate-500">Speedup</div>
+              <div className="font-mono font-semibold tabular-nums text-blue-700 mt-0.5">
+                {gpuResult.speedup}×
+              </div>
+              <div className="text-[11px] text-slate-500">
+                {gpuResult.vectorCount.toLocaleString()} × {gpuResult.dimension}D
+              </div>
+            </div>
+            <div>
+              <div className="text-slate-500">Max Float32 Error</div>
+              <div className="font-mono font-semibold tabular-nums text-emerald-700 mt-0.5">
+                {gpuResult.maxAbsDiff}
+              </div>
+              <div className="text-[11px] text-slate-500 font-mono tabular-nums">
+                top=#{gpuResult.topIndex} (d={gpuResult.topDistance})
+              </div>
+            </div>
+            {gpuResult.fallbackReason && (
+              <div className="col-span-full text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-3 py-1.5">
+                {gpuResult.fallbackReason}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
       <form
         onSubmit={handleRun}
         className="bg-white border border-slate-200 rounded-lg p-5 space-y-4"

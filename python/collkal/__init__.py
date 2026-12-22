@@ -1,6 +1,44 @@
-"""Collkal — Embedded Vector Database Engine & HTTP Client for Python."""
+"""Collkal — Embedded Vector Database Engine, Indexes, Quantization, CLI & HTTP SDK for Python."""
 
+from .benchmark import (
+    IndexBenchmarkResult,
+    benchmark_results_to_json,
+    format_benchmark_markdown,
+    generate_clustered_vectors,
+    run_benchmark_suite,
+)
+from .bm25 import (
+    BM25Hit,
+    BM25Index,
+    FusionHit,
+    extract_document_text,
+    rank_bm25,
+    reciprocal_rank_fusion,
+    stem_token,
+    tokenize,
+)
+from .chunking import (
+    DocumentChunk,
+    chunk_markdown,
+    chunk_sentences,
+    chunks_to_points,
+    deduplicate_chunks,
+    load_csv_documents,
+    load_json_documents,
+    parse_frontmatter,
+    sliding_window_chunks,
+)
 from .client import CollkalClient
+from .clustering import (
+    ClusterSummary,
+    DuplicatePair,
+    cluster_points,
+    find_near_duplicates,
+    find_outliers,
+    project_pca_2d,
+)
+from .diagnostics import CollectionReport, DoctorReport, Issue, SegmentReport, inspect_collection, run_doctor
+from .embeddings import TFIDFEmbedder, TFIDFStats, batch_hash_embed, cosine_similarity, hash_embed, l2_normalize
 from .engine import (
     CollkalCollection,
     CollkalDatabase,
@@ -9,13 +47,89 @@ from .engine import (
     ScoredPoint,
     embed_text,
 )
- 
+from .gpu import ComputeBackendInfo, batch_distances, detect_gpu_backend
+from .hnsw import HNSWIndex
+from .ivf import IVFFlatIndex, IVFStats, recommend_nlist
+from .quantization import BinaryQuantizer, ProductQuantizer, QuantizationStats, ScalarQuantizer8
+from .server import create_server, serve_forever
+from .snapshot import (
+    SNAPSHOT_FORMAT,
+    export_collection_snapshot,
+    export_jsonl,
+    import_jsonl,
+    load_snapshot,
+    restore_collection_snapshot,
+    save_snapshot,
+    validate_snapshot,
+)
+
 __all__ = [
+    "BM25Hit",
+    "BM25Index",
+    "BinaryQuantizer",
+    "ClusterSummary",
+    "CollectionReport",
     "CollkalClient",
     "CollkalCollection",
     "CollkalDatabase",
     "CollkalError",
+    "ComputeBackendInfo",
+    "DoctorReport",
+    "DocumentChunk",
+    "DuplicatePair",
+    "FusionHit",
+    "HNSWIndex",
+    "IVFFlatIndex",
+    "IVFStats",
+    "IndexBenchmarkResult",
+    "Issue",
     "Point",
+    "ProductQuantizer",
+    "QuantizationStats",
+    "SNAPSHOT_FORMAT",
+    "ScalarQuantizer8",
     "ScoredPoint",
+    "SegmentReport",
+    "TFIDFEmbedder",
+    "TFIDFStats",
+    "batch_distances",
+    "batch_hash_embed",
+    "benchmark_results_to_json",
+    "chunk_markdown",
+    "chunk_sentences",
+    "chunks_to_points",
+    "cluster_points",
+    "cosine_similarity",
+    "create_server",
+    "deduplicate_chunks",
+    "detect_gpu_backend",
     "embed_text",
+    "export_collection_snapshot",
+    "export_jsonl",
+    "extract_document_text",
+    "find_near_duplicates",
+    "find_outliers",
+    "format_benchmark_markdown",
+    "generate_clustered_vectors",
+    "hash_embed",
+    "import_jsonl",
+    "inspect_collection",
+    "l2_normalize",
+    "load_csv_documents",
+    "load_json_documents",
+    "load_snapshot",
+    "parse_frontmatter",
+    "project_pca_2d",
+    "rank_bm25",
+    "reciprocal_rank_fusion",
+    "recommend_nlist",
+    "restore_collection_snapshot",
+    "run_benchmark_suite",
+    "run_doctor",
+    "save_snapshot",
+    "serve_forever",
+    "sliding_window_chunks",
+    "stem_token",
+    "tokenize",
+    "validate_snapshot",
 ]
