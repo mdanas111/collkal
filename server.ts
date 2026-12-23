@@ -80,7 +80,7 @@ async function startServer() {
     upstream.on('error', (err) => {
       if (!res.headersSent) res.status(502).json({ error: `Python backend error: ${err.message}` });
     });
-    req.pipe(upstream);
+    req.pipe(upstream); 
   });
 
   if (process.env.NODE_ENV !== 'production') {
