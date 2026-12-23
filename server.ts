@@ -29,7 +29,7 @@ function startPythonBackend(): Promise<{ proc: ChildProcess; port: number }> {
     proc.stdout.on('data', (chunk: Buffer) => {
       buf += chunk.toString('utf8');
       const match = buf.match(/COLLKAL_WORKBENCH_PORT=(\d+)/);
-      if (match && !settled) {
+      if (match && !settled) { 
         settled = true;
         clearTimeout(timeout);
         resolve({ proc, port: Number(match[1]) });
