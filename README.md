@@ -54,7 +54,7 @@ Checks are **separate** so CI and local commits stay fast and modular.
 
 ```bash
 ./scripts/test.sh              # mandatory before commit
-./scripts/build.sh --release   # library only
+./scripts/build.sh --release   # library only 
 ./scripts/example.sh           # optional local / CI example job
 ```
 
