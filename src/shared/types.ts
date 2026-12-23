@@ -67,7 +67,7 @@ export interface SearchRequest {
   ef?: number;
   filter?: MetadataFilter;
   mode?: SearchMode;
-  textQuery?: string;
+  textQuery?: string; 
 }
 
 export interface SearchResponse {
