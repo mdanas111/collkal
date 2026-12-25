@@ -104,7 +104,7 @@ def run_benchmark_suite(
     """Run a comparative Recall@K + latency benchmark across Collkal Python indexes."""
     dataset = generate_clustered_vectors(num_vectors, dimension, seed=seed)
     queries = generate_clustered_vectors(num_queries, dimension, seed=seed + 100)
-    ids = [f"p-{i}" for i in range(num_vectors)]
+    ids = [f"p-{i}" for i in range(num_vectors)] 
     raw_bytes = num_vectors * dimension * 4
 
     def flat_search(q: Sequence[float]) -> list[str]:
