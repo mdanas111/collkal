@@ -3,3 +3,4 @@
   "description": "Collkal full-stack vector storage and nearest-neighbor search engine for Python, Node.js, and modern web stacks, featuring HNSW, binary CRC-32 segments, compaction, and WAL durability.",
   "requestFramePermissions": []
 }
+ 
