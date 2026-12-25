@@ -26,7 +26,7 @@ export function crc32Bytes(bytes: Uint8Array, initial = 0): number {
 
 export function crc32String(text: string): number {
   return crc32Bytes(textEncoder.encode(text));
-}
+} 
 
 export function crc32Float32(values: Float32Array): number {
   return crc32Bytes(new Uint8Array(values.buffer, values.byteOffset, values.byteLength));
