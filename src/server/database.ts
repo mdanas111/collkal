@@ -152,7 +152,7 @@ export class NodeCollkalCollection {
     const loadedManifest = this.disk.readJSON<ManifestDocument>(manifestPath);
     if (loadedManifest) {
       if (loadedManifest.formatVersion !== STORAGE_FORMAT_VERSION) {
-        throw new CollkalError(
+        throw new CollkalError( 
           'corrupted',
           `Unsupported MANIFEST formatVersion ${loadedManifest.formatVersion}`
         );
