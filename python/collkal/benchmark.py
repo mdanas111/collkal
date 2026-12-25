@@ -175,7 +175,7 @@ def run_benchmark_suite(
             lambda q: [ids[i] for _, i in sorted(((sq8.distance_l2_sq(q, c), idx) for idx, c in enumerate(sq8_codes)))[:k]],
             k=k,
             build_ms=sq8_build,
-            memory_bytes=num_vectors * dimension + dimension * 8,
+            memory_bytes=num_vectors * dimension + dimension * 8, 
         )
     )
 
