@@ -5,16 +5,19 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <cerrno>
 #include <filesystem>
-#include <fstream> 
+#include <fstream>
 #include <iomanip>
 #include <iterator>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <queue>
 #include <random>
 #include <set>
+#include <shared_mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -25,6 +28,7 @@
 
 #if defined(__unix__) || defined(__APPLE__)
 #include <fcntl.h>
+#include <sys/file.h>
 #include <unistd.h>
 #endif
 
@@ -246,30 +250,152 @@ inline bool extract_json_bool(const std::string& src, const std::string& key, bo
     return fallback;
 }
 
-inline void fsync_path(const std::filesystem::path& p) {
+inline std::string escape_field(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) {
+        switch (c) {
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            case ';': out += "\\;"; break;
+            case '=': out += "\\="; break;
+            default: out.push_back(static_cast<char>(c)); break;
+        }
+    }
+    return out;
+}
+
+inline std::string unescape_field(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '\\' && i + 1 < s.size()) {
+            const char nxt = s[++i];
+            switch (nxt) {
+                case 'n': out.push_back('\n'); break;
+                case 'r': out.push_back('\r'); break;
+                case 't': out.push_back('\t'); break;
+                case '\\': out.push_back('\\'); break;
+                case ';': out.push_back(';'); break;
+                case '=': out.push_back('='); break;
+                default: out.push_back(nxt); break;
+            }
+        } else {
+            out.push_back(s[i]);
+        }
+    }
+    return out;
+}
+
+inline void fsync_path(const std::filesystem::path& p, bool ignore_einval = false) {
 #if defined(__unix__) || defined(__APPLE__)
     int fd = ::open(p.c_str(), O_RDONLY);
-    if (fd >= 0) {
-        ::fsync(fd);
-        ::close(fd);
+    if (fd < 0) {
+        if (ignore_einval && (errno == EINVAL || errno == EBADF || errno == EACCES)) return;
+        throw CollkalError("io", "Failed to open path for fsync: " + p.string() + " (" + std::strerror(errno) + ")");
+    }
+    int rc = ::fsync(fd);
+    int saved_errno = errno;
+    ::close(fd);
+    if (rc != 0) {
+        if (ignore_einval && (saved_errno == EINVAL || saved_errno == EROFS || saved_errno == EBADF)) return;
+        throw CollkalError("io", "fsync failed on: " + p.string() + " (" + std::strerror(saved_errno) + ")");
     }
 #else
     (void)p;
+    (void)ignore_einval;
 #endif
 }
 
+inline void fsync_parent_dir(const std::filesystem::path& target) {
+    const auto parent = target.parent_path();
+    if (!parent.empty()) {
+        fsync_path(parent, true);
+    }
+}
+
 inline void write_text_atomic(const std::filesystem::path& target, const std::string& content, bool sync = true) {
-    std::filesystem::create_directories(target.parent_path());
+    if (!target.parent_path().empty()) {
+        std::filesystem::create_directories(target.parent_path());
+    }
     auto tmp = target;
     tmp += ".tmp";
+    std::error_code rm_ec;
     {
         std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
         if (!ofs) throw CollkalError("io", "Failed to open temp file for write: " + tmp.string());
-        ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+        if (!content.empty()) {
+            ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+            if (!ofs) {
+                ofs.close();
+                std::filesystem::remove(tmp, rm_ec);
+                throw CollkalError("io", "Failed to write temp file: " + tmp.string());
+            }
+        }
         ofs.flush();
+        if (!ofs) {
+            ofs.close();
+            std::filesystem::remove(tmp, rm_ec);
+            throw CollkalError("io", "Failed to flush temp file: " + tmp.string());
+        }
+        ofs.close();
+        if (!ofs) {
+            std::filesystem::remove(tmp, rm_ec);
+            throw CollkalError("io", "Failed to close temp file: " + tmp.string());
+        }
     }
-    if (sync) fsync_path(tmp);
-    std::filesystem::rename(tmp, target);
+    try {
+        if (sync) fsync_path(tmp);
+        std::filesystem::rename(tmp, target);
+        if (sync) fsync_parent_dir(target);
+    } catch (...) {
+        std::filesystem::remove(tmp, rm_ec);
+        throw;
+    }
+}
+
+inline void append_text_checked(const std::filesystem::path& target, const std::string& content, bool sync = true) {
+    if (content.empty()) return;
+    if (!target.parent_path().empty()) {
+        std::filesystem::create_directories(target.parent_path());
+    }
+    const bool existed = std::filesystem::exists(target);
+#if defined(__unix__) || defined(__APPLE__)
+    int fd = ::open(target.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) {
+        throw CollkalError("io", "Failed to open WAL for append: " + target.string() + " (" + std::strerror(errno) + ")");
+    }
+    std::size_t written = 0;
+    while (written < content.size()) {
+        ssize_t n = ::write(fd, content.data() + written, content.size() - written);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            int saved = errno;
+            ::close(fd);
+            throw CollkalError("io", "WAL append write failed: " + std::string(std::strerror(saved)));
+        }
+        written += static_cast<std::size_t>(n);
+    }
+    if (sync && ::fsync(fd) != 0) {
+        int saved = errno;
+        ::close(fd);
+        throw CollkalError("io", "WAL fsync failed: " + std::string(std::strerror(saved)));
+    }
+    if (::close(fd) != 0) {
+        throw CollkalError("io", "WAL close failed: " + std::string(std::strerror(errno)));
+    }
+    if (sync && !existed) fsync_parent_dir(target);
+#else
+    std::ofstream ofs(target, std::ios::binary | std::ios::app);
+    if (!ofs) throw CollkalError("io", "Failed to open WAL for append: " + target.string());
+    ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+    ofs.flush();
+    if (!ofs) throw CollkalError("io", "WAL append write failed: " + target.string());
+    ofs.close();
+    if (!ofs) throw CollkalError("io", "WAL close failed: " + target.string());
+#endif
 }
 
 inline std::string read_text(const std::filesystem::path& p) {
@@ -280,11 +406,20 @@ inline std::string read_text(const std::filesystem::path& p) {
     return ss.str();
 }
 
+inline void validate_finite_vec(const std::vector<float>& v, const std::string& label = "vector") {
+    for (float x : v) {
+        if (!std::isfinite(x)) {
+            throw CollkalError("invalidArgument", "Non-finite float value in " + label);
+        }
+    }
+}
+
 inline std::vector<float> normalize_vec(const std::vector<float>& v) {
+    validate_finite_vec(v);
     double sum_sq = 0.0;
     for (float x : v) sum_sq += static_cast<double>(x) * static_cast<double>(x);
     double norm = std::sqrt(sum_sq);
-    if (norm == 0.0) {
+    if (norm == 0.0 || !std::isfinite(norm)) {
         throw CollkalError("zeroVectorNotAllowed", "Zero vector cannot be normalized");
     }
     std::vector<float> out(v.size());
@@ -325,7 +460,7 @@ inline std::string encode_payload_line(const std::map<std::string, std::string>&
     for (const auto& [k, v] : payload) {
         if (!first) os << ";";
         first = false;
-        os << json_escape(k) << "=" << json_escape(v);
+        os << escape_field(k) << "=" << escape_field(v);
     }
     return os.str();
 }
@@ -333,12 +468,37 @@ inline std::string encode_payload_line(const std::map<std::string, std::string>&
 inline std::map<std::string, std::string> decode_payload_line(const std::string& raw) {
     std::map<std::string, std::string> out;
     if (raw.empty()) return out;
-    std::istringstream ss(raw);
-    std::string item;
-    while (std::getline(ss, item, ';')) {
-        auto eq = item.find('=');
-        if (eq != std::string::npos) {
-            out[item.substr(0, eq)] = item.substr(eq + 1);
+    // Split on unescaped ';' and '='
+    std::size_t i = 0;
+    while (i < raw.size()) {
+        std::string key;
+        std::string val;
+        bool in_val = false;
+        while (i < raw.size()) {
+            char c = raw[i];
+            if (c == '\\' && i + 1 < raw.size()) {
+                char nxt = raw[++i];
+                char decoded = nxt;
+                if (nxt == 'n') decoded = '\n';
+                else if (nxt == 'r') decoded = '\r';
+                else if (nxt == 't') decoded = '\t';
+                if (in_val) val.push_back(decoded);
+                else key.push_back(decoded);
+                ++i;
+            } else if (!in_val && c == '=') {
+                in_val = true;
+                ++i;
+            } else if (c == ';') {
+                ++i;
+                break;
+            } else {
+                if (in_val) val.push_back(c);
+                else key.push_back(c);
+                ++i;
+            }
+        }
+        if (in_val) {
+            out[std::move(key)] = std::move(val);
         }
     }
     return out;
@@ -447,30 +607,62 @@ inline uint32_t write_segment_files(
 
     {
         auto tmp = seg_dir / "VECTORS.bin.tmp";
-        std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
-        if (!ofs) throw CollkalError("io", "Failed to open VECTORS.bin.tmp for write");
-        ofs.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
-        ofs.flush();
-        fsync_path(tmp);
-        std::filesystem::rename(tmp, seg_dir / "VECTORS.bin");
+        std::error_code rm_ec;
+        {
+            std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+            if (!ofs) throw CollkalError("io", "Failed to open VECTORS.bin.tmp for write");
+            ofs.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+            if (!ofs) {
+                ofs.close();
+                std::filesystem::remove(tmp, rm_ec);
+                throw CollkalError("io", "Failed to write VECTORS.bin.tmp");
+            }
+            ofs.flush();
+            if (!ofs) {
+                ofs.close();
+                std::filesystem::remove(tmp, rm_ec);
+                throw CollkalError("io", "Failed to flush VECTORS.bin.tmp");
+            }
+            ofs.close();
+            if (!ofs) {
+                std::filesystem::remove(tmp, rm_ec);
+                throw CollkalError("io", "Failed to close VECTORS.bin.tmp");
+            }
+        }
+        try {
+            fsync_path(tmp);
+            std::filesystem::rename(tmp, seg_dir / "VECTORS.bin");
+            fsync_parent_dir(seg_dir / "VECTORS.bin");
+        } catch (...) {
+            std::filesystem::remove(tmp, rm_ec);
+            throw;
+        }
     }
 
     std::ostringstream ids_os, pay_os, tomb_os;
-    for (const auto& id : ids) ids_os << id << "\n";
+    for (const auto& id : ids) ids_os << escape_field(id) << "\n";
     for (const auto& p : payloads) pay_os << encode_payload_line(p) << "\n";
-    for (const auto& t : tombstones) tomb_os << t << "\n";
+    for (const auto& t : tombstones) tomb_os << escape_field(t) << "\n";
 
-    write_text_atomic(seg_dir / "IDS.bin", ids_os.str());
-    write_text_atomic(seg_dir / "PAYLOAD.bin", pay_os.str());
-    write_text_atomic(seg_dir / "TOMBSTONES.bin", tomb_os.str());
+    const std::string ids_str = ids_os.str();
+    const std::string pay_str = pay_os.str();
+    const std::string tomb_str = tomb_os.str();
+
+    write_text_atomic(seg_dir / "IDS.bin", ids_str);
+    write_text_atomic(seg_dir / "PAYLOAD.bin", pay_str);
+    write_text_atomic(seg_dir / "TOMBSTONES.bin", tomb_str);
 
     std::ostringstream smeta;
     smeta << "{\n"
           << "  \"formatVersion\": 1,\n"
+          << "  \"engineFormat\": \"cpp-tsv-v1\",\n"
           << "  \"segmentId\": " << seg_id << ",\n"
           << "  \"dimension\": " << dimension << ",\n"
           << "  \"rowCount\": " << ids.size() << ",\n"
-          << "  \"vectorsCrc32\": " << vec_crc << "\n"
+          << "  \"vectorsCrc32\": " << vec_crc << ",\n"
+          << "  \"idsCrc32\": " << crc32_string(ids_str) << ",\n"
+          << "  \"payloadsCrc32\": " << crc32_string(pay_str) << ",\n"
+          << "  \"tombstonesCrc32\": " << crc32_string(tomb_str) << "\n"
           << "}\n";
     write_text_atomic(seg_dir / "SEGMENT_META.json", smeta.str());
     return vec_crc;
@@ -533,14 +725,13 @@ public:
         for (int lc = top_connect; lc >= 0; --lc) {
             auto candidates = search_layer(vec, curr, ef_construction_, lc);
             const std::size_t max_deg = (lc == 0) ? m_max0_ : m_;
-            std::vector<uint32_t> selected;
-            selected.reserve(std::min(max_deg, candidates.size()));
-            for (const auto& [dist, cand_slot] : candidates) {
-                (void)dist;
-                if (cand_slot == slot) continue;
-                selected.push_back(cand_slot);
-                if (selected.size() >= max_deg) break;
+            std::vector<DistSlot> filtered;
+            filtered.reserve(candidates.size());
+            for (const auto& ds : candidates) {
+                if (ds.second != slot) filtered.push_back(ds);
             }
+            // HNSW Algorithm 4: SELECT-NEIGHBORS-HEURISTIC (diversity + keepPrunedConnections)
+            std::vector<uint32_t> selected = select_neighbors_heuristic(filtered, max_deg);
             nodes_[slot].neighbors[static_cast<std::size_t>(lc)] = selected;
 
             for (uint32_t nb : selected) {
@@ -550,13 +741,19 @@ public:
                 }
                 if (nb_links.size() > max_deg) {
                     const std::vector<float>& nb_vec = nodes_[nb].vector;
-                    std::sort(nb_links.begin(), nb_links.end(), [&](uint32_t a, uint32_t b) {
-                        const float da = compute_distance(nb_vec, nodes_[a].vector.data(), dim_, metric_);
-                        const float db = compute_distance(nb_vec, nodes_[b].vector.data(), dim_, metric_);
-                        if (da != db) return da < db;
-                        return a < b;
+                    std::vector<DistSlot> nb_cands;
+                    nb_cands.reserve(nb_links.size());
+                    for (uint32_t link_slot : nb_links) {
+                        nb_cands.emplace_back(
+                            compute_distance(nb_vec, nodes_[link_slot].vector.data(), dim_, metric_),
+                            link_slot
+                        );
+                    }
+                    std::sort(nb_cands.begin(), nb_cands.end(), [](const DistSlot& a, const DistSlot& b) {
+                        if (a.first != b.first) return a.first < b.first;
+                        return a.second < b.second;
                     });
-                    nb_links.resize(max_deg);
+                    nb_links = select_neighbors_heuristic(nb_cands, max_deg);
                 }
             }
 
@@ -662,6 +859,39 @@ private:
         return static_cast<int>(-std::log(r) * level_mult_);
     }
 
+    std::vector<uint32_t> select_neighbors_heuristic(
+        const std::vector<DistSlot>& sorted_candidates,
+        std::size_t max_deg
+    ) const {
+        std::vector<uint32_t> selected;
+        std::vector<uint32_t> discarded;
+        selected.reserve(std::min(max_deg, sorted_candidates.size()));
+        for (const auto& [dist_q, cand] : sorted_candidates) {
+            if (selected.size() >= max_deg) break;
+            const auto& cand_vec = nodes_[cand].vector;
+            bool diverse = true;
+            for (uint32_t chosen : selected) {
+                const float d_ec = compute_distance(cand_vec, nodes_[chosen].vector.data(), dim_, metric_);
+                if (d_ec < dist_q) {
+                    diverse = false;
+                    break;
+                }
+            }
+            if (diverse) {
+                selected.push_back(cand);
+            } else {
+                discarded.push_back(cand);
+            }
+        }
+        if (selected.size() < max_deg) {
+            for (uint32_t cand : discarded) {
+                selected.push_back(cand);
+                if (selected.size() >= max_deg) break;
+            }
+        }
+        return selected;
+    }
+
     void greedy_descend(const std::vector<float>& query, uint32_t& curr, float& curr_dist, int layer) const {
         bool improved = true;
         while (improved) {
@@ -744,11 +974,13 @@ public:
         std::filesystem::path root,
         CollectionConfig cfg,
         DurabilityLevel durability,
-        uint64_t next_segment_id = 1
+        uint64_t next_segment_id = 1,
+        std::size_t mutable_segment_max_points = 10000
     ) : root_(std::move(root)),
         config_(std::move(cfg)),
         durability_(durability),
-        next_segment_id_(next_segment_id) {
+        next_segment_id_(next_segment_id),
+        mutable_segment_max_points_(mutable_segment_max_points) {
         if (!detail::is_safe_name(config_.name)) {
             throw CollkalError("invalidArgument", "Invalid collection name: " + config_.name);
         }
@@ -773,7 +1005,19 @@ public:
     const std::string& name() const { return config_.name; }
 
     void upsert(const std::vector<Point>& points) {
+        std::unique_lock<std::shared_mutex> lock(mu_);
         ensure_open();
+        std::string wal_batch;
+        std::vector<std::string> new_lines;
+        new_lines.reserve(points.size());
+        struct Staged {
+            std::string id;
+            std::vector<float> vec;
+            std::map<std::string, std::string> payload;
+        };
+        std::vector<Staged> staged;
+        staged.reserve(points.size());
+
         for (const auto& pt : points) {
             if (pt.id.empty() || pt.id.size() > 512) {
                 throw CollkalError("invalidPointID", "Invalid point ID");
@@ -781,18 +1025,49 @@ public:
             if (pt.vector.size() != config_.dimension) {
                 throw CollkalError("invalidDimension", "Vector dimension mismatch for " + pt.id);
             }
+            detail::validate_finite_vec(pt.vector, "point '" + pt.id + "'");
             std::vector<float> vec = config_.normalize_vectors ? detail::normalize_vec(pt.vector) : pt.vector;
-            mutable_[pt.id] = Entry{vec, pt.payload};
-            id_index_[pt.id] = Location{false, 0, 0};
-            epoch_tombstones_.erase(pt.id);
-            if (hnsw_) hnsw_->upsert(pt.id, vec);
-            append_wal_upsert(pt.id, vec, pt.payload);
+            std::string line = format_wal_upsert(pt.id, vec, pt.payload);
+            wal_batch += line;
+            wal_batch.push_back('\n');
+            new_lines.push_back(std::move(line));
+            staged.push_back(Staged{pt.id, std::move(vec), pt.payload});
         }
-        flush_wal(durability_ == DurabilityLevel::Strict);
+
+        if (!wal_batch.empty()) {
+            detail::append_text_checked(wal_path_, wal_batch, durability_ == DurabilityLevel::Strict);
+        }
+        for (auto& line : new_lines) {
+            wal_lines_.push_back(std::move(line));
+        }
+        for (auto& st : staged) {
+            if (hnsw_) hnsw_->upsert(st.id, st.vec);
+            id_index_[st.id] = Location{false, 0, 0};
+            epoch_tombstones_.erase(st.id);
+            mutable_[std::move(st.id)] = Entry{std::move(st.vec), std::move(st.payload)};
+        }
+
+        if (mutable_segment_max_points_ > 0 && mutable_.size() >= mutable_segment_max_points_) {
+            seal_locked();
+        }
     }
 
     void remove(const std::vector<std::string>& ids) {
+        std::unique_lock<std::shared_mutex> lock(mu_);
         ensure_open();
+        std::string wal_batch;
+        std::vector<std::string> new_lines;
+        new_lines.reserve(ids.size());
+        for (const auto& id : ids) {
+            std::string line = format_wal_delete(id);
+            wal_batch += line;
+            wal_batch.push_back('\n');
+            new_lines.push_back(std::move(line));
+        }
+        if (!wal_batch.empty()) {
+            detail::append_text_checked(wal_path_, wal_batch, durability_ == DurabilityLevel::Strict);
+        }
+        for (auto& line : new_lines) wal_lines_.push_back(std::move(line));
         for (const auto& id : ids) {
             auto it = id_index_.find(id);
             if (it != id_index_.end()) {
@@ -806,20 +1081,23 @@ public:
                     break;
                 }
             }
-            append_wal_delete(id);
         }
-        flush_wal(durability_ == DurabilityLevel::Strict);
     }
 
-    std::size_t count() const { return id_index_.size(); }
+    std::size_t count() const {
+        std::shared_lock<std::shared_mutex> lock(mu_);
+        return id_index_.size();
+    }
 
     std::vector<ScoredPoint> search(const SearchRequest& req) const {
+        std::shared_lock<std::shared_mutex> lock(mu_);
         if (req.vector.size() != config_.dimension) {
             throw CollkalError("invalidDimension", "Query dimension mismatch");
         }
         if (req.k == 0) {
             throw CollkalError("invalidArgument", "k must be >= 1");
         }
+        detail::validate_finite_vec(req.vector, "query vector");
         if (id_index_.empty()) return {};
 
         std::vector<float> query = config_.normalize_vectors ? detail::normalize_vec(req.vector) : req.vector;
@@ -927,69 +1205,17 @@ public:
     }
 
     bool seal() {
+        std::unique_lock<std::shared_mutex> lock(mu_);
         ensure_open();
-        if (mutable_.empty() && epoch_tombstones_.empty()) return false;
-
-        uint64_t seg_id = next_segment_id_++;
-        persist_meta();
-
-        std::ostringstream dir_ss;
-        dir_ss << "seg-" << std::setw(6) << std::setfill('0') << seg_id;
-        auto seg_dir = coll_dir_ / "segments" / dir_ss.str();
-        std::filesystem::create_directories(seg_dir);
-
-        std::vector<std::string> ids;
-        std::vector<float> flat_vectors;
-        std::vector<std::map<std::string, std::string>> payloads;
-        for (const auto& [id, entry] : mutable_) {
-            ids.push_back(id);
-            flat_vectors.insert(flat_vectors.end(), entry.vector.begin(), entry.vector.end());
-            payloads.push_back(entry.payload);
-        }
-
-        std::vector<std::string> tombstones(epoch_tombstones_.begin(), epoch_tombstones_.end());
-        detail::write_segment_files(
-            seg_dir,
-            seg_id,
-            config_.dimension,
-            ids,
-            flat_vectors,
-            payloads,
-            tombstones
-        );
-
-        manifest_seg_ids_.push_back(seg_id);
-        manifest_generation_ += 1;
-        manifest_wal_epoch_ += 1;
-        persist_manifest();
-
-        wal_lines_.clear();
-        flush_wal(true);
-
-        SealedSegment seg;
-        seg.id = seg_id;
-        seg.ids = ids;
-        seg.vectors = flat_vectors;
-        seg.payloads = payloads;
-        seg.tombstones = std::move(tombstones);
-        sealed_.push_back(std::move(seg));
-
-        for (std::size_t r = 0; r < ids.size(); ++r) {
-            id_index_[ids[r]] = Location{true, seg_id, r};
-        }
-        for (const auto& t : epoch_tombstones_) {
-            id_index_.erase(t);
-        }
-        mutable_.clear();
-        epoch_tombstones_.clear();
-        return true;
+        return seal_locked();
     }
 
     CompactionReport compact() {
+        std::unique_lock<std::shared_mutex> lock(mu_);
         ensure_open();
         CompactionReport report;
         if (!mutable_.empty() || !epoch_tombstones_.empty()) {
-            seal();
+            seal_locked();
         }
         if (sealed_.empty()) {
             report.live_points = id_index_.size();
@@ -1082,23 +1308,28 @@ public:
     }
 
     void checkpoint() {
+        std::unique_lock<std::shared_mutex> lock(mu_);
         ensure_open();
         if (!mutable_.empty() || !epoch_tombstones_.empty()) {
-            seal();
+            seal_locked();
             return;
         }
-        flush_wal(true);
+        if (std::filesystem::exists(wal_path_)) detail::fsync_path(wal_path_);
     }
 
     void prepare_for_close(bool sync_wal) {
+        std::unique_lock<std::shared_mutex> lock(mu_);
         closed_ = true;
-        if (sync_wal) flush_wal(true);
+        if (sync_wal && std::filesystem::exists(wal_path_)) {
+            detail::fsync_path(wal_path_);
+        }
     }
 
     void persist_meta() const {
         std::ostringstream os;
         os << "{\n"
            << "  \"formatVersion\": 1,\n"
+           << "  \"engineFormat\": \"cpp-tsv-v1\",\n"
            << "  \"config\": {\n"
            << "    \"name\": \"" << detail::json_escape(config_.name) << "\",\n"
            << "    \"dimension\": " << config_.dimension << ",\n"
@@ -1114,7 +1345,10 @@ public:
         detail::write_text_atomic(meta_path_, os.str());
     }
 
-    std::vector<uint64_t> manifest_segment_ids() const { return manifest_seg_ids_; }
+    std::vector<uint64_t> manifest_segment_ids() const {
+        std::shared_lock<std::shared_mutex> lock(mu_);
+        return manifest_seg_ids_;
+    }
 
 private:
     struct Entry {
@@ -1134,6 +1368,7 @@ private:
         std::vector<std::string> tombstones;
     };
 
+    mutable std::shared_mutex mu_;
     std::filesystem::path root_;
     std::filesystem::path coll_dir_;
     std::filesystem::path wal_path_;
@@ -1142,6 +1377,7 @@ private:
     CollectionConfig config_;
     DurabilityLevel durability_;
     uint64_t next_segment_id_ = 1;
+    std::size_t mutable_segment_max_points_ = 10000;
     uint64_t manifest_generation_ = 0;
     uint64_t manifest_wal_epoch_ = 0;
     std::vector<uint64_t> manifest_seg_ids_;
@@ -1155,6 +1391,64 @@ private:
 
     void ensure_open() const {
         if (closed_) throw CollkalError("closed", "Collection is closed");
+    }
+
+    bool seal_locked() {
+        if (mutable_.empty() && epoch_tombstones_.empty()) return false;
+
+        uint64_t seg_id = next_segment_id_++;
+        persist_meta();
+
+        std::ostringstream dir_ss;
+        dir_ss << "seg-" << std::setw(6) << std::setfill('0') << seg_id;
+        auto seg_dir = coll_dir_ / "segments" / dir_ss.str();
+        std::filesystem::create_directories(seg_dir);
+
+        std::vector<std::string> ids;
+        std::vector<float> flat_vectors;
+        std::vector<std::map<std::string, std::string>> payloads;
+        for (const auto& [id, entry] : mutable_) {
+            ids.push_back(id);
+            flat_vectors.insert(flat_vectors.end(), entry.vector.begin(), entry.vector.end());
+            payloads.push_back(entry.payload);
+        }
+
+        std::vector<std::string> tombstones(epoch_tombstones_.begin(), epoch_tombstones_.end());
+        detail::write_segment_files(
+            seg_dir,
+            seg_id,
+            config_.dimension,
+            ids,
+            flat_vectors,
+            payloads,
+            tombstones
+        );
+
+        manifest_seg_ids_.push_back(seg_id);
+        manifest_generation_ += 1;
+        manifest_wal_epoch_ += 1;
+        persist_manifest();
+
+        wal_lines_.clear();
+        replace_wal_atomic(true);
+
+        SealedSegment seg;
+        seg.id = seg_id;
+        seg.ids = ids;
+        seg.vectors = flat_vectors;
+        seg.payloads = payloads;
+        seg.tombstones = std::move(tombstones);
+        sealed_.push_back(std::move(seg));
+
+        for (std::size_t r = 0; r < ids.size(); ++r) {
+            id_index_[ids[r]] = Location{true, seg_id, r};
+        }
+        for (const auto& t : epoch_tombstones_) {
+            id_index_.erase(t);
+        }
+        mutable_.clear();
+        epoch_tombstones_.clear();
+        return true;
     }
 
     const SealedSegment* find_sealed(uint64_t seg_id) const {
@@ -1246,6 +1540,12 @@ private:
             std::ostringstream dir_ss;
             dir_ss << "seg-" << std::setw(6) << std::setfill('0') << seg_id;
             auto seg_dir = coll_dir_ / "segments" / dir_ss.str();
+            if (std::filesystem::exists(seg_dir / "IDS.json") && !std::filesystem::exists(seg_dir / "IDS.bin")) {
+                throw CollkalError(
+                    "incompatibleFormat",
+                    "Segment uses Python JSON format (IDS.json); refusing to open from C++ engine."
+                );
+            }
             auto smeta_raw = detail::read_text(seg_dir / "SEGMENT_META.json");
             uint32_t expected_crc = static_cast<uint32_t>(detail::extract_json_uint(smeta_raw, "vectorsCrc32", 0));
             std::size_t row_count = detail::extract_json_uint(smeta_raw, "rowCount", 0);
@@ -1279,16 +1579,41 @@ private:
                 std::memcpy(&seg.vectors[i], &bits, sizeof(float));
             }
 
-            std::istringstream ids_ss(detail::read_text(seg_dir / "IDS.bin"));
+            const std::string ids_raw = detail::read_text(seg_dir / "IDS.bin");
+            if (smeta_raw.find("\"idsCrc32\"") != std::string::npos) {
+                const uint32_t ids_crc = static_cast<uint32_t>(detail::extract_json_uint(smeta_raw, "idsCrc32", 0));
+                if (crc32_string(ids_raw) != ids_crc) {
+                    throw CollkalError("corrupted", "CRC-32 checksum mismatch on IDS.bin");
+                }
+            }
+            std::istringstream ids_ss(ids_raw);
             std::string line;
-            while (std::getline(ids_ss, line)) if (!line.empty()) seg.ids.push_back(line);
+            while (std::getline(ids_ss, line)) {
+                if (!line.empty()) seg.ids.push_back(detail::unescape_field(line));
+            }
 
-            std::istringstream pay_ss(detail::read_text(seg_dir / "PAYLOAD.bin"));
+            const std::string pay_raw = detail::read_text(seg_dir / "PAYLOAD.bin");
+            if (smeta_raw.find("\"payloadsCrc32\"") != std::string::npos) {
+                const uint32_t pay_crc = static_cast<uint32_t>(detail::extract_json_uint(smeta_raw, "payloadsCrc32", 0));
+                if (crc32_string(pay_raw) != pay_crc) {
+                    throw CollkalError("corrupted", "CRC-32 checksum mismatch on PAYLOAD.bin");
+                }
+            }
+            std::istringstream pay_ss(pay_raw);
             while (std::getline(pay_ss, line)) seg.payloads.push_back(detail::decode_payload_line(line));
             while (seg.payloads.size() < seg.ids.size()) seg.payloads.emplace_back();
 
-            std::istringstream tomb_ss(detail::read_text(seg_dir / "TOMBSTONES.bin"));
-            while (std::getline(tomb_ss, line)) if (!line.empty()) seg.tombstones.push_back(line);
+            const std::string tomb_raw = detail::read_text(seg_dir / "TOMBSTONES.bin");
+            if (smeta_raw.find("\"tombstonesCrc32\"") != std::string::npos) {
+                const uint32_t tomb_crc = static_cast<uint32_t>(detail::extract_json_uint(smeta_raw, "tombstonesCrc32", 0));
+                if (crc32_string(tomb_raw) != tomb_crc) {
+                    throw CollkalError("corrupted", "CRC-32 checksum mismatch on TOMBSTONES.bin");
+                }
+            }
+            std::istringstream tomb_ss(tomb_raw);
+            while (std::getline(tomb_ss, line)) {
+                if (!line.empty()) seg.tombstones.push_back(detail::unescape_field(line));
+            }
 
             for (std::size_t r = 0; r < seg.ids.size(); ++r) {
                 id_index_[seg.ids[r]] = Location{true, seg_id, r};
@@ -1299,25 +1624,29 @@ private:
         }
     }
 
-    void append_wal_upsert(const std::string& id, const std::vector<float>& vec, const std::map<std::string, std::string>& payload) {
+    static std::string format_wal_upsert(
+        const std::string& id,
+        const std::vector<float>& vec,
+        const std::map<std::string, std::string>& payload
+    ) {
         std::ostringstream body;
-        body << "U\t" << detail::json_escape(id) << "\t";
+        body << "U\t" << detail::escape_field(id) << "\t";
         for (std::size_t i = 0; i < vec.size(); ++i) {
             if (i > 0) body << ",";
             body << std::setprecision(9) << vec[i];
         }
         body << "\t" << detail::encode_payload_line(payload);
         uint32_t crc = crc32_string(body.str());
-        wal_lines_.push_back(std::to_string(crc) + "|" + body.str());
+        return std::to_string(crc) + "|" + body.str();
     }
 
-    void append_wal_delete(const std::string& id) {
-        std::string body = "D\t" + detail::json_escape(id);
+    static std::string format_wal_delete(const std::string& id) {
+        std::string body = "D\t" + detail::escape_field(id);
         uint32_t crc = crc32_string(body);
-        wal_lines_.push_back(std::to_string(crc) + "|" + body);
+        return std::to_string(crc) + "|" + body;
     }
 
-    void flush_wal(bool sync) const {
+    void replace_wal_atomic(bool sync) const {
         std::ostringstream os;
         for (const auto& l : wal_lines_) os << l << "\n";
         detail::write_text_atomic(wal_path_, os.str(), sync);
@@ -1325,13 +1654,23 @@ private:
 
     void replay_wal() {
         if (!std::filesystem::exists(wal_path_)) return;
-        std::istringstream ss(detail::read_text(wal_path_));
+        const std::string raw = detail::read_text(wal_path_);
+        std::istringstream ss(raw);
         std::string line;
         std::vector<std::string> valid;
         bool truncated = false;
+        std::size_t line_no = 0;
 
         while (std::getline(ss, line)) {
+            ++line_no;
             if (line.empty()) continue;
+            // Fail closed on foreign Python JSON WAL records — never truncate them!
+            if (line.front() == '{') {
+                throw CollkalError(
+                    "incompatibleFormat",
+                    "WAL uses Python JSON format; refusing to truncate or load it from the C++ engine."
+                );
+            }
             auto bar = line.find('|');
             if (bar == std::string::npos) {
                 truncated = true;
@@ -1358,24 +1697,38 @@ private:
                 std::vector<float> vec;
                 std::istringstream vss(cols[2]);
                 std::string num;
-                while (std::getline(vss, num, ',')) {
-                    if (!num.empty()) vec.push_back(std::stof(num));
+                try {
+                    while (std::getline(vss, num, ',')) {
+                        if (!num.empty()) vec.push_back(std::stof(num));
+                    }
+                } catch (...) {
+                    truncated = true;
+                    break;
                 }
                 if (vec.size() != config_.dimension) {
                     truncated = true;
                     break;
                 }
+                detail::validate_finite_vec(vec, "WAL upsert");
+                const std::string id = detail::unescape_field(cols[1]);
                 std::map<std::string, std::string> payload =
                     cols.size() >= 4 ? detail::decode_payload_line(cols[3]) : std::map<std::string, std::string>{};
-                mutable_[cols[1]] = Entry{std::move(vec), std::move(payload)};
-                id_index_[cols[1]] = Location{false, 0, 0};
-                epoch_tombstones_.erase(cols[1]);
+                mutable_[id] = Entry{std::move(vec), std::move(payload)};
+                id_index_[id] = Location{false, 0, 0};
+                epoch_tombstones_.erase(id);
                 valid.push_back(line);
             } else if (cols.size() >= 2 && cols[0] == "D") {
-                auto it = id_index_.find(cols[1]);
+                const std::string id = detail::unescape_field(cols[1]);
+                auto it = id_index_.find(id);
                 if (it != id_index_.end()) {
-                    if (!it->second.is_sealed) mutable_.erase(cols[1]);
+                    if (!it->second.is_sealed) mutable_.erase(id);
                     id_index_.erase(it);
+                }
+                for (const auto& seg : sealed_) {
+                    if (std::find(seg.ids.begin(), seg.ids.end(), id) != seg.ids.end()) {
+                        epoch_tombstones_.insert(id);
+                        break;
+                    }
                 }
                 valid.push_back(line);
             } else {
@@ -1383,9 +1736,10 @@ private:
                 break;
             }
         }
+        (void)line_no;
 
         wal_lines_ = std::move(valid);
-        if (truncated) flush_wal(true);
+        if (truncated) replace_wal_atomic(true);
     }
 };
 
@@ -1393,48 +1747,93 @@ class Database {
 public:
     static std::shared_ptr<Database> open(const std::filesystem::path& path, DatabaseConfig cfg = {}) {
         std::filesystem::create_directories(path / "collections");
-        auto db_meta = path / "DB_META.json";
-        auto catalog = path / "CATALOG.json";
         auto db = std::shared_ptr<Database>(new Database(path, cfg));
+        db->acquire_lock();
 
-        if (std::filesystem::exists(db_meta) && std::filesystem::exists(catalog)) {
-            auto meta_raw = detail::read_text(db_meta);
-            db->config_.durability = durability_from_string(
-                detail::extract_json_string(meta_raw, "durability", "balanced")
-            );
-            for (const auto& entry : std::filesystem::directory_iterator(path / "collections")) {
-                if (!entry.is_directory()) continue;
-                auto cmeta_path = entry.path() / "COLL_META.json";
-                if (!std::filesystem::exists(cmeta_path)) continue;
-                auto cmeta = detail::read_text(cmeta_path);
-                CollectionConfig ccfg;
-                ccfg.name = detail::extract_json_string(cmeta, "name");
-                ccfg.dimension = detail::extract_json_uint(cmeta, "dimension", 1);
-                ccfg.metric = metric_from_string(detail::extract_json_string(cmeta, "metric", "cosine"));
-                ccfg.index = index_from_string(detail::extract_json_string(cmeta, "index", "flat"));
-                ccfg.normalize_vectors = detail::extract_json_bool(cmeta, "normalizeVectors", false);
-                ccfg.hnsw.m = detail::extract_json_uint(cmeta, "hnswM", 16);
-                ccfg.hnsw.ef_construction = detail::extract_json_uint(cmeta, "hnswEfConstruction", 200);
-                ccfg.hnsw.ef_search = detail::extract_json_uint(cmeta, "hnswEfSearch", 64);
-                uint64_t next_seg = detail::extract_json_uint(cmeta, "nextSegmentId", 1);
-                db->collections_[ccfg.name] = std::make_shared<Collection>(path, ccfg, db->config_.durability, next_seg);
+        try {
+            auto db_meta = path / "DB_META.json";
+            auto catalog = path / "CATALOG.json";
+            if (std::filesystem::exists(db_meta) && std::filesystem::exists(catalog)) {
+                auto meta_raw = detail::read_text(db_meta);
+                auto engine_fmt = detail::extract_json_string(meta_raw, "engineFormat", "");
+                if (!engine_fmt.empty() && engine_fmt != "cpp-tsv-v1") {
+                    throw CollkalError(
+                        "incompatibleFormat",
+                        "Database uses '" + engine_fmt + "' format; refusing to open from C++ engine."
+                    );
+                }
+                auto cat_raw = detail::read_text(catalog);
+                if (cat_raw.find("\"collections\": {") != std::string::npos ||
+                    cat_raw.find("\"collections\":{") != std::string::npos) {
+                    throw CollkalError(
+                        "incompatibleFormat",
+                        "CATALOG.json uses Python object format; refusing to open from C++ engine."
+                    );
+                }
+                db->config_.durability = durability_from_string(
+                    detail::extract_json_string(meta_raw, "durability", "balanced")
+                );
+                for (const auto& entry : std::filesystem::directory_iterator(path / "collections")) {
+                    if (!entry.is_directory()) continue;
+                    auto cmeta_path = entry.path() / "COLL_META.json";
+                    if (!std::filesystem::exists(cmeta_path)) continue;
+                    auto cmeta = detail::read_text(cmeta_path);
+                    auto c_fmt = detail::extract_json_string(cmeta, "engineFormat", "");
+                    if (!c_fmt.empty() && c_fmt != "cpp-tsv-v1") {
+                        throw CollkalError(
+                            "incompatibleFormat",
+                            "Collection uses '" + c_fmt + "' format; refusing to open from C++ engine."
+                        );
+                    }
+                    CollectionConfig ccfg;
+                    ccfg.name = detail::extract_json_string(cmeta, "name");
+                    ccfg.dimension = detail::extract_json_uint(cmeta, "dimension", 1);
+                    ccfg.metric = metric_from_string(detail::extract_json_string(cmeta, "metric", "cosine"));
+                    ccfg.index = index_from_string(detail::extract_json_string(cmeta, "index", "flat"));
+                    ccfg.normalize_vectors = detail::extract_json_bool(cmeta, "normalizeVectors", false);
+                    ccfg.hnsw.m = detail::extract_json_uint(cmeta, "hnswM", 16);
+                    ccfg.hnsw.ef_construction = detail::extract_json_uint(cmeta, "hnswEfConstruction", 200);
+                    ccfg.hnsw.ef_search = detail::extract_json_uint(cmeta, "hnswEfSearch", 64);
+                    uint64_t next_seg = detail::extract_json_uint(cmeta, "nextSegmentId", 1);
+                    db->collections_[ccfg.name] = std::make_shared<Collection>(
+                        path,
+                        ccfg,
+                        db->config_.durability,
+                        next_seg,
+                        db->config_.mutable_segment_max_points
+                    );
+                }
+            } else {
+                std::ostringstream dmos;
+                dmos << "{\n  \"formatVersion\": 1,\n  \"engineFormat\": \"cpp-tsv-v1\",\n  \"durability\": \""
+                     << durability_to_string(cfg.durability) << "\"\n}\n";
+                detail::write_text_atomic(db_meta, dmos.str());
+                db->persist_catalog();
             }
-        } else {
-            std::ostringstream dmos;
-            dmos << "{\n  \"formatVersion\": 1,\n  \"durability\": \""
-                 << durability_to_string(cfg.durability) << "\"\n}\n";
-            detail::write_text_atomic(db_meta, dmos.str());
-            db->persist_catalog();
+        } catch (...) {
+            db->release_lock();
+            throw;
         }
         return db;
     }
 
+    ~Database() {
+        release_lock();
+    }
+
     std::shared_ptr<Collection> create_collection(const CollectionConfig& cfg) {
+        std::lock_guard<std::mutex> lock(mu_);
         ensure_open();
         if (collections_.count(cfg.name)) {
             throw CollkalError("collectionExists", "Collection already exists: " + cfg.name);
         }
-        auto coll = std::make_shared<Collection>(root_, cfg, config_.durability, 1);
+        auto coll = std::make_shared<Collection>(
+            root_,
+            cfg,
+            config_.durability,
+            1,
+            config_.mutable_segment_max_points
+        );
         coll->persist_meta();
         collections_[cfg.name] = coll;
         persist_catalog();
@@ -1442,6 +1841,7 @@ public:
     }
 
     std::shared_ptr<Collection> collection(const std::string& name) const {
+        std::lock_guard<std::mutex> lock(mu_);
         ensure_open();
         auto it = collections_.find(name);
         if (it == collections_.end()) {
@@ -1451,6 +1851,7 @@ public:
     }
 
     std::vector<std::string> list_collections() const {
+        std::lock_guard<std::mutex> lock(mu_);
         ensure_open();
         std::vector<std::string> names;
         for (const auto& [k, _] : collections_) names.push_back(k);
@@ -1458,15 +1859,18 @@ public:
     }
 
     void checkpoint() {
+        std::lock_guard<std::mutex> lock(mu_);
         ensure_open();
         for (auto& [_, coll] : collections_) coll->checkpoint();
     }
 
     void close() {
+        std::lock_guard<std::mutex> lock(mu_);
         if (closed_) throw CollkalError("closed", "Database already closed");
         for (auto& [_, coll] : collections_) coll->prepare_for_close(true);
         closed_ = true;
         collections_.clear();
+        release_lock();
     }
 
 private:
@@ -1477,9 +1881,34 @@ private:
         if (closed_) throw CollkalError("closed", "Database is closed");
     }
 
+    void acquire_lock() {
+#if defined(__unix__) || defined(__APPLE__)
+        const auto lock_path = root_ / ".collkal.lock";
+        int fd = ::open(lock_path.c_str(), O_CREAT | O_RDWR, 0600);
+        if (fd < 0) {
+            throw CollkalError("io", "Failed to open lock file: " + lock_path.string());
+        }
+        if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+            ::close(fd);
+            throw CollkalError("locked", "Database is already open by another writer: " + root_.string());
+        }
+        lock_fd_ = fd;
+#endif
+    }
+
+    void release_lock() {
+#if defined(__unix__) || defined(__APPLE__)
+        if (lock_fd_ >= 0) {
+            ::flock(lock_fd_, LOCK_UN);
+            ::close(lock_fd_);
+            lock_fd_ = -1;
+        }
+#endif
+    }
+
     void persist_catalog() const {
         std::ostringstream os;
-        os << "{\n  \"formatVersion\": 1,\n  \"collections\": [";
+        os << "{\n  \"formatVersion\": 1,\n  \"engineFormat\": \"cpp-tsv-v1\",\n  \"collections\": [";
         bool first = true;
         for (const auto& [name, _] : collections_) {
             if (!first) os << ", ";
@@ -1490,9 +1919,11 @@ private:
         detail::write_text_atomic(root_ / "CATALOG.json", os.str());
     }
 
+    mutable std::mutex mu_;
     std::filesystem::path root_;
     DatabaseConfig config_;
     std::map<std::string, std::shared_ptr<Collection>> collections_;
+    int lock_fd_ = -1;
     bool closed_ = false;
 };
 

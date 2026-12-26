@@ -8,6 +8,7 @@ and restore, benchmarks, crash-recovery tests, and QuickStart runners).
 
 from __future__ import annotations
 
+import hmac
 import json
 import math
 import os
@@ -21,25 +22,38 @@ import sys
 import tempfile
 import threading
 import time
-import zlib
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None  # type: ignore[assignment]
+
 from .bm25 import rank_bm25, reciprocal_rank_fusion
 from .clustering import project_pca_2d
 from .engine import (
+    CPP_WAL_LINE_RE,
+    DEFAULT_MUTABLE_MAX_POINTS,
+    PYTHON_ENGINE_FORMAT,
     STORAGE_FORMAT_VERSION,
     CollkalError,
+    _append_wal_lines,
+    _canonical_wal_crc,
     _compute_distance,
-    _crc32_bytes,
     _crc32_str,
+    _fsync_file,
     _matches_filter,
     _normalize_vector,
     _read_vectors_bin,
+    _replace_wal_atomic,
+    _validate_finite_vector,
+    _verify_json_crc,
     _write_json_atomic,
+    _write_text_atomic,
     _write_vectors_bin_atomic,
     embed_text,
 )
@@ -101,7 +115,14 @@ def _now_ms() -> int:
 class WorkbenchCollection:
     """Collection matching Collkal's exact on-disk segment/WAL format and UI snapshot schema."""
 
-    def __init__(self, root: Path, config: dict[str, Any], durability: str, next_segment_id: int = 1) -> None:
+    def __init__(
+        self,
+        root: Path,
+        config: dict[str, Any],
+        durability: str,
+        next_segment_id: int = 1,
+        mutable_segment_max_points: int = DEFAULT_MUTABLE_MAX_POINTS,
+    ) -> None:
         name = str(config.get("name", "")).strip()
         if not SAFE_NAME_RE.match(name) or ".." in name:
             raise CollkalError("invalidArgument", f"Unsafe collection name: {name}")
@@ -134,6 +155,7 @@ class WorkbenchCollection:
         }
         self.durability = durability
         self.next_segment_id = max(1, int(next_segment_id))
+        self.mutable_segment_max_points = max(0, int(mutable_segment_max_points))
         self.dir = root / "collections" / name
         self.wal_path = self.dir / "wal" / "wal.log"
         self.manifest_path = self.dir / "MANIFEST.json"
@@ -181,20 +203,21 @@ class WorkbenchCollection:
             self.meta_path,
             {
                 "formatVersion": STORAGE_FORMAT_VERSION,
+                "engineFormat": PYTHON_ENGINE_FORMAT,
                 "config": self.config,
                 "nextSegmentId": self.next_segment_id,
                 "nextRowId": 1,
             },
         )
 
-    def _write_wal(self, sync: bool) -> None:
-        self.wal_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.wal_path, "w", encoding="utf-8") as fh:
-            for rec in self.wal_records:
-                fh.write(json.dumps(rec) + "\n")
-            fh.flush()
-            if sync:
-                os.fsync(fh.fileno())
+    def _append_wal(self, new_lines: list[str], sync: bool) -> None:
+        _append_wal_lines(self.wal_path, new_lines, sync=sync)
+
+    def _replace_wal(self, sync: bool) -> None:
+        _replace_wal_atomic(self.wal_path, [json.dumps(r) for r in self.wal_records], sync=sync)
+
+    def fsync_wal(self) -> None:
+        _fsync_file(self.wal_path)
 
     def _load_sealed(self) -> None:
         if self.manifest_path.exists():
@@ -216,21 +239,25 @@ class WorkbenchCollection:
         dim = self.config["dimension"]
         for seg_id in manifest_ids:
             sdir = self._seg_dir(seg_id)
+            if (sdir / "IDS.bin").exists() and not (sdir / "IDS.json").exists():
+                raise CollkalError(
+                    "incompatibleFormat",
+                    f"Segment seg-{seg_id:06d} uses C++ IDS.bin format; refusing to open from Python workbench.",
+                )
             meta = json.loads((sdir / "SEGMENT_META.json").read_text(encoding="utf-8"))
             ids_raw = (sdir / "IDS.json").read_text(encoding="utf-8")
             pay_raw = (sdir / "PAYLOAD.json").read_text(encoding="utf-8")
             tomb_raw = (sdir / "TOMBSTONES.json").read_text(encoding="utf-8")
-            vectors = _read_vectors_bin(sdir / "VECTORS.bin", meta["vectorsCrc32"], meta["rowCount"] * dim)
             ids = json.loads(ids_raw)
-            expected_ids_crc = meta.get("idsCrc32")
-            if expected_ids_crc is not None:
-                raw_crc = _crc32_str(ids_raw)
-                compact_crc = _crc32_str(json.dumps(ids))
-                tight_crc = _crc32_str(json.dumps(ids, separators=(",", ":")))
-                if expected_ids_crc not in (raw_crc, compact_crc, tight_crc):
-                    raise CollkalError("corrupted", f"IDS.json CRC-32 mismatch in seg-{seg_id:06d}")
-            payloads = [_to_payload_map(_to_plain_payload(p)) for p in json.loads(pay_raw)]
+            payloads_raw = json.loads(pay_raw)
             tombstones = json.loads(tomb_raw)
+
+            _verify_json_crc(ids_raw, ids, meta.get("idsCrc32"), f"seg-{seg_id:06d}/IDS.json")
+            _verify_json_crc(pay_raw, payloads_raw, meta.get("payloadsCrc32"), f"seg-{seg_id:06d}/PAYLOAD.json")
+            _verify_json_crc(tomb_raw, tombstones, meta.get("tombstonesCrc32"), f"seg-{seg_id:06d}/TOMBSTONES.json")
+
+            vectors = _read_vectors_bin(sdir / "VECTORS.bin", meta["vectorsCrc32"], meta["rowCount"] * dim)
+            payloads = [_to_payload_map(_to_plain_payload(p)) for p in payloads_raw]
             self.sealed.append(
                 {
                     "id": seg_id,
@@ -250,35 +277,64 @@ class WorkbenchCollection:
             self.recovery["loadedSegments"] += 1
             self.recovery["verifiedChecksums"] += 4
 
+    def _verify_wal_record_crc(self, rec: dict[str, Any], line_no: int) -> None:
+        stored = rec.get("crc32")
+        if stored is None:
+            return
+        expected = int(stored) & 0xFFFFFFFF
+        kind = rec.get("kind")
+        candidates: set[int] = {_canonical_wal_crc(rec)}
+        if kind == "upsert" and "id" in rec and "vector" in rec:
+            candidates.add(_crc32_str(json.dumps({"id": rec["id"], "vector": rec["vector"]}, sort_keys=True)))
+        elif kind == "delete" and "ids" in rec:
+            candidates.add(_crc32_str(json.dumps(rec["ids"])))
+        if expected not in candidates:
+            raise CollkalError("corrupted", f"WAL CRC-32 mismatch on line {line_no}")
+
     def _replay_wal(self) -> None:
         if not self.wal_path.exists():
             return
+        raw_lines = self.wal_path.read_text(encoding="utf-8").splitlines(keepends=True)
         valid: list[dict[str, Any]] = []
         truncated = False
-        for line in self.wal_path.read_text(encoding="utf-8").splitlines():
-            s = line.strip()
+        for idx, raw_line in enumerate(raw_lines):
+            has_nl = raw_line.endswith("\n") or raw_line.endswith("\r")
+            s = raw_line.strip()
             if not s:
                 continue
+            if CPP_WAL_LINE_RE.match(s):
+                raise CollkalError(
+                    "incompatibleFormat",
+                    "WAL uses C++ TSV format; refusing to truncate or open from Python workbench.",
+                )
             try:
                 rec = json.loads(s)
-                if not isinstance(rec, dict) or rec.get("kind") == "corruptedTail":
+            except json.JSONDecodeError:
+                if idx == len(raw_lines) - 1 or not has_nl:
                     truncated = True
                     break
-                valid.append(rec)
-            except json.JSONDecodeError:
+                raise CollkalError("corrupted", f"Corrupted WAL record on line {idx + 1}")
+            if not isinstance(rec, dict):
+                if idx == len(raw_lines) - 1:
+                    truncated = True
+                    break
+                raise CollkalError("corrupted", f"Invalid WAL record type on line {idx + 1}")
+            if rec.get("kind") == "corruptedTail":
                 truncated = True
                 break
+            self._verify_wal_record_crc(rec, idx + 1)
+            valid.append(rec)
 
         self.wal_records = valid
         if truncated:
             self.recovery["truncatedTornTail"] = True
-            self._write_wal(sync=True)
+            self._replace_wal(sync=True)
 
         for rec in valid:
             kind = rec.get("kind")
             if kind == "upsert":
                 pid = str(rec["id"])
-                vec = [float(x) for x in rec["vector"]]
+                vec = _validate_finite_vector(list(rec["vector"]), f"WAL upsert '{pid}'")
                 pay = _to_payload_map(_to_plain_payload(rec.get("payload")))
                 self.mutable[pid] = (vec, pay)
                 self.id_index[pid] = ("mutable", 0, 0)
@@ -332,6 +388,10 @@ class WorkbenchCollection:
         now = _now_ms()
         sync = self.durability == "strict"
 
+        new_recs: list[dict[str, Any]] = []
+        new_lines: list[str] = []
+        staged: list[tuple[str, list[float], dict[str, Any]]] = []
+
         for pt in points:
             pid = str(pt.get("id", "")).strip()
             if not pid:
@@ -341,7 +401,7 @@ class WorkbenchCollection:
                 raw_vec = embed_text(pt["text"], dim)
             if not isinstance(raw_vec, list) or len(raw_vec) != dim:
                 raise CollkalError("invalidDimension", f"Point '{pid}' must have vector of dimension {dim}")
-            vec = [float(x) for x in raw_vec]
+            vec = _validate_finite_vector(raw_vec, f"point '{pid}'")
             if do_norm:
                 vec = _normalize_vector(vec)
             pay = _to_payload_map(_to_plain_payload(pt.get("payload")))
@@ -354,15 +414,22 @@ class WorkbenchCollection:
                 "synced": sync,
                 "timestamp": now,
             }
-            rec["crc32"] = _crc32_str(json.dumps({"id": pid, "vector": vec}, sort_keys=True))
-            self.wal_records.append(rec)
+            rec["crc32"] = _canonical_wal_crc(rec)
+            new_recs.append(rec)
+            new_lines.append(json.dumps(rec))
+            staged.append((pid, vec, pay))
+
+        self._append_wal(new_lines, sync=sync)
+        self.wal_records.extend(new_recs)
+        for pid, vec, pay in staged:
             self.mutable[pid] = (vec, pay)
             self.id_index[pid] = ("mutable", 0, 0)
             self.epoch_tombstones.discard(pid)
             if self.hnsw is not None:
                 self.hnsw.upsert(pid, vec)
 
-        self._write_wal(sync=sync)
+        if self.mutable_segment_max_points > 0 and len(self.mutable) >= self.mutable_segment_max_points:
+            self.seal()
 
     def delete(self, ids: list[str]) -> None:
         if not ids:
@@ -374,9 +441,9 @@ class WorkbenchCollection:
             "synced": sync,
             "timestamp": _now_ms(),
         }
-        rec["crc32"] = _crc32_str(json.dumps(rec["ids"]))
+        rec["crc32"] = _canonical_wal_crc(rec)
+        self._append_wal([json.dumps(rec)], sync=sync)
         self.wal_records.append(rec)
-        self._write_wal(sync=sync)
         for pid in ids:
             self._apply_delete_mem(str(pid))
 
@@ -399,15 +466,16 @@ class WorkbenchCollection:
 
         sdir = self._seg_dir(seg_id)
         vec_crc, vec_bytes = _write_vectors_bin_atomic(sdir / "VECTORS.bin", flat)
-        ids_json = json.dumps(ids)
-        pay_json = json.dumps(payloads)
-        tomb_json = json.dumps(tombstones)
-        _write_json_atomic(sdir / "IDS.json", ids)
-        _write_json_atomic(sdir / "PAYLOAD.json", payloads)
-        _write_json_atomic(sdir / "TOMBSTONES.json", tombstones)
+        ids_json = json.dumps(ids, indent=2)
+        pay_json = json.dumps(payloads, indent=2)
+        tomb_json = json.dumps(tombstones, indent=2)
+        _write_text_atomic(sdir / "IDS.json", ids_json)
+        _write_text_atomic(sdir / "PAYLOAD.json", pay_json)
+        _write_text_atomic(sdir / "TOMBSTONES.json", tomb_json)
 
         meta = {
             "formatVersion": STORAGE_FORMAT_VERSION,
+            "engineFormat": PYTHON_ENGINE_FORMAT,
             "segmentId": seg_id,
             "dimension": self.config["dimension"],
             "rowCount": len(ids),
@@ -426,7 +494,7 @@ class WorkbenchCollection:
         _write_json_atomic(self.manifest_path, self.manifest)
 
         self.wal_records = []
-        self._write_wal(sync=True)
+        self._replace_wal(sync=True)
 
         self.sealed.append(
             {
@@ -487,20 +555,24 @@ class WorkbenchCollection:
 
         sdir = self._seg_dir(new_seg_id)
         vec_crc, vec_bytes = _write_vectors_bin_atomic(sdir / "VECTORS.bin", flat)
-        _write_json_atomic(sdir / "IDS.json", ids)
-        _write_json_atomic(sdir / "PAYLOAD.json", payloads)
-        _write_json_atomic(sdir / "TOMBSTONES.json", [])
+        ids_json = json.dumps(ids, indent=2)
+        pay_json = json.dumps(payloads, indent=2)
+        tomb_json = json.dumps([], indent=2)
+        _write_text_atomic(sdir / "IDS.json", ids_json)
+        _write_text_atomic(sdir / "PAYLOAD.json", pay_json)
+        _write_text_atomic(sdir / "TOMBSTONES.json", tomb_json)
 
         meta = {
             "formatVersion": STORAGE_FORMAT_VERSION,
+            "engineFormat": PYTHON_ENGINE_FORMAT,
             "segmentId": new_seg_id,
             "dimension": self.config["dimension"],
             "rowCount": len(ids),
             "index": self.config["index"],
             "vectorsCrc32": vec_crc,
-            "idsCrc32": _crc32_str(json.dumps(ids)),
-            "payloadsCrc32": _crc32_str(json.dumps(payloads)),
-            "tombstonesCrc32": _crc32_str(json.dumps([])),
+            "idsCrc32": _crc32_str(ids_json),
+            "payloadsCrc32": _crc32_str(pay_json),
+            "tombstonesCrc32": _crc32_str(tomb_json),
             "vectorBytes": vec_bytes,
         }
         _write_json_atomic(sdir / "SEGMENT_META.json", meta)
@@ -572,7 +644,7 @@ class WorkbenchCollection:
         if vector is not None:
             if len(vector) != dim:
                 raise CollkalError("invalidDimension", f"Expected query dimension {dim}, got {len(vector)}")
-            qvec = [float(x) for x in vector]
+            qvec = _validate_finite_vector(vector, "query vector")
             if self.config["normalizeVectors"]:
                 qvec = _normalize_vector(qvec)
         elif text and text.strip():
@@ -802,6 +874,8 @@ class WorkbenchDatabase:
         self.started_at = time.time()
         self.db_meta_path = self.root / "DB_META.json"
         self.catalog_path = self.root / "CATALOG.json"
+        self._lock_path = self.root / ".collkal.lock"
+        self._lock_fd: int | None = None
         self.config: dict[str, Any] = {
             "durability": durability,
             "compute": "cpu",
@@ -811,28 +885,83 @@ class WorkbenchDatabase:
         }
         self._collections: dict[str, WorkbenchCollection] = {}
 
-        if self.db_meta_path.exists() and self.catalog_path.exists():
-            meta = json.loads(self.db_meta_path.read_text(encoding="utf-8"))
-            if isinstance(meta.get("config"), dict):
-                self.config.update(meta["config"])
-            catalog = json.loads(self.catalog_path.read_text(encoding="utf-8"))
-            for name in catalog.get("collections", {}):
-                cmeta_path = self.root / "collections" / name / "COLL_META.json"
-                if not cmeta_path.exists():
-                    continue
-                cmeta = json.loads(cmeta_path.read_text(encoding="utf-8"))
-                self._collections[name] = WorkbenchCollection(
-                    self.root,
-                    cmeta["config"],
-                    self.config["durability"],
-                    next_segment_id=int(cmeta.get("nextSegmentId", 1)),
-                )
-        else:
-            self._persist_db_meta()
-            self._persist_catalog()
+        self._acquire_lock()
+        try:
+            if self.db_meta_path.exists() and self.catalog_path.exists():
+                meta = json.loads(self.db_meta_path.read_text(encoding="utf-8"))
+                fmt = meta.get("engineFormat")
+                if fmt and fmt != PYTHON_ENGINE_FORMAT:
+                    raise CollkalError(
+                        "incompatibleFormat",
+                        f"Database uses '{fmt}' format; refusing to open from Python workbench.",
+                    )
+                if isinstance(meta.get("config"), dict):
+                    self.config.update(meta["config"])
+                catalog = json.loads(self.catalog_path.read_text(encoding="utf-8"))
+                if isinstance(catalog.get("collections"), list):
+                    raise CollkalError(
+                        "incompatibleFormat",
+                        "CATALOG.json uses C++ array format; refusing to open from Python workbench.",
+                    )
+                for name in catalog.get("collections", {}):
+                    cmeta_path = self.root / "collections" / name / "COLL_META.json"
+                    if not cmeta_path.exists():
+                        continue
+                    cmeta = json.loads(cmeta_path.read_text(encoding="utf-8"))
+                    self._collections[name] = WorkbenchCollection(
+                        self.root,
+                        cmeta["config"],
+                        self.config["durability"],
+                        next_segment_id=int(cmeta.get("nextSegmentId", 1)),
+                        mutable_segment_max_points=int(self.config.get("mutableSegmentMaxPoints", 10000)),
+                    )
+            else:
+                self._persist_db_meta()
+                self._persist_catalog()
+        except Exception:
+            self._release_lock()
+            raise
+
+    def _acquire_lock(self) -> None:
+        if fcntl is None:
+            return
+        fd = os.open(str(self._lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            os.close(fd)
+            raise CollkalError("locked", f"Database at '{self.root}' is already open by another writer") from exc
+        self._lock_fd = fd
+
+    def _release_lock(self) -> None:
+        if self._lock_fd is None:
+            return
+        try:
+            if fcntl is not None:
+                fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
+        finally:
+            try:
+                os.close(self._lock_fd)
+            finally:
+                self._lock_fd = None
+
+    def close(self) -> None:
+        try:
+            for coll in self._collections.values():
+                coll.fsync_wal()
+        finally:
+            self._collections.clear()
+            self._release_lock()
 
     def _persist_db_meta(self) -> None:
-        _write_json_atomic(self.db_meta_path, {"formatVersion": STORAGE_FORMAT_VERSION, "config": self.config})
+        _write_json_atomic(
+            self.db_meta_path,
+            {
+                "formatVersion": STORAGE_FORMAT_VERSION,
+                "engineFormat": PYTHON_ENGINE_FORMAT,
+                "config": self.config,
+            },
+        )
 
     def _persist_catalog(self) -> None:
         _write_json_atomic(
@@ -897,21 +1026,23 @@ class WorkbenchDatabase:
     def list_disk_files(self) -> list[dict[str, Any]]:
         entries: list[dict[str, Any]] = []
         for path in sorted(self.root.rglob("*")):
-            if not path.is_file():
+            if not path.is_file() or path.name == ".collkal.lock":
                 continue
             rel = str(path.relative_to(self.root))
-            raw = path.read_bytes()
+            size = path.stat().st_size
             is_bin = path.suffix.lower() == ".bin"
             if is_bin:
-                preview = f"Binary Float32LE ({len(raw)} bytes)"
-                if len(raw) >= 4:
-                    crc = struct.unpack("<I", raw[-4:])[0]
+                preview = f"Binary Float32LE ({size} bytes)"
+                if size >= 4:
+                    with open(path, "rb") as fh:
+                        fh.seek(size - 4)
+                        crc = struct.unpack("<I", fh.read(4))[0]
                     preview += f" • Trailer CRC-32: {_format_hex_crc(crc)}"
                 content = preview
             else:
-                text = raw.decode("utf-8", errors="replace")
-                content = text if len(text) <= 4000 else text[:4000] + "\n... (truncated)"
-            entries.append({"path": rel, "bytes": len(raw), "isBinary": is_bin, "content": content})
+                # Never expose raw file contents in /api/state or mutation responses (audit C4).
+                content = f"{path.suffix.lstrip('.').upper() or 'DATA'} file ({size} bytes) — contents omitted from state response."
+            entries.append({"path": rel, "bytes": size, "isBinary": is_bin, "content": content})
         return entries
 
     def state_response(self) -> dict[str, Any]:
@@ -1025,7 +1156,16 @@ def _run_workbench_benchmark(cfg: dict[str, Any]) -> dict[str, Any]:
 
     flat_lats.sort()
     hnsw_lats.sort()
-    p95_idx = min(len(flat_lats) - 1, int(round(0.95 * (len(flat_lats) - 1))))
+
+    def _pct(values: list[float], p: float) -> float:
+        idx = (len(values) - 1) * (p / 100.0)
+        lo = int(math.floor(idx))
+        hi = min(len(values) - 1, int(math.ceil(idx)))
+        if lo == hi:
+            return values[lo]
+        frac = idx - lo
+        return values[lo] + (values[hi] - values[lo]) * frac
+
     flat_avg = sum(flat_lats) / len(flat_lats)
     hnsw_avg = sum(hnsw_lats) / len(hnsw_lats)
     return {
@@ -1041,10 +1181,14 @@ def _run_workbench_benchmark(cfg: dict[str, Any]) -> dict[str, Any]:
         },
         "hnswBuildMs": round(build_ms, 2),
         "flatAvgMs": round(flat_avg, 3),
-        "flatP95Ms": round(flat_lats[p95_idx], 3),
+        "flatP50Ms": round(_pct(flat_lats, 50.0), 3),
+        "flatP95Ms": round(_pct(flat_lats, 95.0), 3),
+        "flatP99Ms": round(_pct(flat_lats, 99.0), 3),
         "flatQps": round(1000.0 / max(1e-6, flat_avg), 1),
         "hnswAvgMs": round(hnsw_avg, 3),
-        "hnswP95Ms": round(hnsw_lats[p95_idx], 3),
+        "hnswP50Ms": round(_pct(hnsw_lats, 50.0), 3),
+        "hnswP95Ms": round(_pct(hnsw_lats, 95.0), 3),
+        "hnswP99Ms": round(_pct(hnsw_lats, 99.0), 3),
         "hnswQps": round(1000.0 / max(1e-6, hnsw_avg), 1),
         "speedup": round(flat_avg / max(1e-6, hnsw_avg), 2),
         "recallAtK": round(hits / max(1, queries * k), 4),
@@ -1061,6 +1205,8 @@ def serve_workbench(root_path: str | Path, *, host: str = "127.0.0.1", port: int
     seed_initial_collections(db_holder["db"])
     repo_root = Path(__file__).resolve().parents[2]
 
+    required_token = os.environ.get("COLLKAL_WORKBENCH_TOKEN", "").strip()
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
@@ -1076,8 +1222,37 @@ def serve_workbench(root_path: str | Path, *, host: str = "127.0.0.1", port: int
             self.end_headers()
             self.wfile.write(raw)
 
+        def _authorized(self, *, path: str, method: str) -> bool:
+            if path == "/api/health" and method == "GET":
+                return True
+            if required_token:
+                auth = (self.headers.get("Authorization") or "").strip()
+                bearer = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+                hdr_tok = (self.headers.get("X-Collkal-Token") or "").strip()
+                supplied = bearer or hdr_tok
+                if not supplied or not hmac.compare_digest(supplied, required_token):
+                    self._send(401, {"error": "Authentication token required", "code": "unauthorized"})
+                    return False
+            if method in ("POST", "PUT", "PATCH", "DELETE"):
+                origin = (self.headers.get("Origin") or "").strip()
+                if origin:
+                    origin_host = urlparse(origin).netloc.lower()
+                    fwd_host = (self.headers.get("X-Forwarded-Host") or "").split(",", 1)[0].strip().lower()
+                    expected_host = fwd_host or (self.headers.get("Host") or "").strip().lower()
+                    if not origin_host or not expected_host or origin_host != expected_host:
+                        self._send(403, {"error": "Cross-origin request blocked", "code": "forbiddenOrigin"})
+                        return False
+            if method in ("POST", "PUT", "PATCH"):
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                if length > 0:
+                    ct = (self.headers.get("Content-Type") or "").lower()
+                    if not ct.startswith("application/json"):
+                        self._send(415, {"error": "Content-Type must be application/json", "code": "unsupportedMediaType"})
+                        return False
+            return True
+
         def _read_json(self) -> dict[str, Any]:
-            length = int(self.headers.get("Content-Length", "0"))
+            length = int(self.headers.get("Content-Length", "0") or "0")
             if length <= 0:
                 return {}
             return json.loads(self.rfile.read(length).decode("utf-8"))
@@ -1088,6 +1263,8 @@ def serve_workbench(root_path: str | Path, *, host: str = "127.0.0.1", port: int
                     "collectionNotFound": 404,
                     "collectionExists": 409,
                     "corrupted": 500,
+                    "incompatibleFormat": 409,
+                    "locked": 423,
                     "closed": 409,
                 }
                 self._send(status_map.get(exc.code, 400), {"error": str(exc), "code": exc.code})
@@ -1101,6 +1278,8 @@ def serve_workbench(root_path: str | Path, *, host: str = "127.0.0.1", port: int
         def do_GET(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
             path = unquote(parsed.path).rstrip("/") or "/"
+            if not self._authorized(path=path, method="GET"):
+                return
             qs = parse_qs(parsed.query)
             try:
                 with state_lock:
@@ -1169,6 +1348,8 @@ def serve_workbench(root_path: str | Path, *, host: str = "127.0.0.1", port: int
 
         def do_DELETE(self) -> None:  # noqa: N802
             path = unquote(urlparse(self.path).path).rstrip("/") or "/"
+            if not self._authorized(path=path, method="DELETE"):
+                return
             try:
                 with state_lock:
                     db = db_holder["db"]
@@ -1184,6 +1365,8 @@ def serve_workbench(root_path: str | Path, *, host: str = "127.0.0.1", port: int
 
         def do_POST(self) -> None:  # noqa: N802
             path = unquote(urlparse(self.path).path).rstrip("/") or "/"
+            if not self._authorized(path=path, method="POST"):
+                return
             try:
                 body = self._read_json()
                 if path == "/api/benchmark":
@@ -1260,6 +1443,7 @@ def serve_workbench(root_path: str | Path, *, host: str = "127.0.0.1", port: int
                         self._send(200, {"ok": True, "state": db.state_response()})
                         return
                     if path == "/api/database/reopen":
+                        db_holder["db"].close()
                         db_holder["db"] = WorkbenchDatabase(root)
                         self._send(200, {"reopened": True, "state": db_holder["db"].state_response()})
                         return
@@ -1268,6 +1452,7 @@ def serve_workbench(root_path: str | Path, *, host: str = "127.0.0.1", port: int
                         if lvl not in ("relaxed", "balanced", "strict"):
                             raise CollkalError("invalidArgument", "Durability must be relaxed, balanced, or strict")
                         db.update_durability(lvl)
+                        db.close()
                         db_holder["db"] = WorkbenchDatabase(root)
                         self._send(200, {"durability": lvl, "state": db_holder["db"].state_response()})
                         return
@@ -1353,4 +1538,6 @@ def serve_workbench(root_path: str | Path, *, host: str = "127.0.0.1", port: int
     except KeyboardInterrupt:
         pass
     finally:
+        with state_lock:
+            db_holder["db"].close()
         server.server_close()

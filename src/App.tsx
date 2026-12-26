@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  Database as DatabaseIcon,
   FlaskConical,
   Gauge,
   HardDrive,
@@ -22,6 +21,7 @@ import { ApiExplorerPanel } from './components/ApiExplorerPanel';
 import { BenchmarkPanel } from './components/BenchmarkPanel';
 import { LabPanel } from './components/LabPanel';
 import { NewCollectionModal } from './components/NewCollectionModal';
+import { PixelWordmark } from './components/PixelWordmark';
 import { PointsPanel } from './components/PointsPanel';
 import { SearchPanel } from './components/SearchPanel';
 import { StoragePanel } from './components/StoragePanel';
@@ -48,6 +48,7 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState<{ kind: 'info' | 'error'; text: string } | null>(null);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [showWordmark, setShowWordmark] = useState(true);
   const [darkMode, setDarkMode] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
     try {
@@ -347,12 +348,13 @@ export default function App() {
           mobileNavOpen ? 'translate-x-0' : '-translate-x-full'
         }`}
       >
-        <div className="h-14 px-5 flex items-center justify-between border-b border-slate-200">
-          <div className="flex items-center gap-2.5">
-            <DatabaseIcon className="w-4 h-4 text-blue-600 shrink-0" />
-            <span className="font-display text-base font-bold tracking-tight text-slate-900 whitespace-nowrap">
-              Collkal
-            </span>
+        <div className="h-14 px-5 bg-white dark:bg-[#eaff00] flex items-center justify-between border-b border-slate-200">
+          <div className="flex items-center min-w-0">
+            <PixelWordmark
+              variant="compact"
+              darkMode={darkMode}
+              onClick={() => setShowWordmark(true)}
+            />
           </div>
           <button
             type="button"
@@ -392,7 +394,7 @@ export default function App() {
           </nav>
         </div>
 
-        <div className="flex-1 p-3 overflow-y-auto">
+        <div className="flex-1 p-3 bg-white dark:bg-[#010101] overflow-y-auto">
           <div className="px-2 pb-2 flex items-center justify-between">
             <span className="text-xs font-medium text-slate-500">Collections</span>
             <button
@@ -464,8 +466,8 @@ export default function App() {
       </aside>
 
       {/* Main Content */}
-      <div className="flex-1 min-w-0 flex flex-col">
-        <header className="h-14 px-4 sm:px-6 bg-white border-b border-slate-200 flex items-center justify-between gap-3 sm:gap-8 shrink-0">
+      <div className="flex-1 min-w-0 flex flex-col bg-slate-50 dark:bg-[#000eff]">
+        <header className="h-14 px-4 sm:px-6 bg-white dark:bg-[#0050ff] border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 sm:gap-8 shrink-0">
           <div className="flex items-center gap-2 text-sm text-slate-500 min-w-0">
             <button
               type="button"
@@ -514,6 +516,14 @@ export default function App() {
         </header>
 
         <main className="flex-1 p-6 max-w-6xl w-full mx-auto space-y-6">
+          {showWordmark && (
+            <PixelWordmark
+              variant="showcase"
+              darkMode={darkMode}
+              onDismiss={() => setShowWordmark(false)}
+            />
+          )}
+
           {notice && (
             <div
               className={`px-4 py-2.5 text-xs rounded-md border flex items-center justify-between gap-4 ${

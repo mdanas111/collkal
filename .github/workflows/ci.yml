@@ -16,7 +16,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Build library (--release)
-        run: bash ./scripts/build.sh --release
+        run: ./scripts/build.sh --release
 
   build-linux:
     name: Build (Linux)
@@ -27,7 +27,7 @@ jobs:
         with: 
           python-version: '3.12'
       - name: Build library (--release)
-        run: bash ./scripts/build.sh --release
+        run: ./scripts/build.sh --release
 
   test-linux:
     name: Test (Linux CPU)
@@ -38,7 +38,20 @@ jobs:
         with:
           python-version: '3.12'
       - name: Run C++20 & Python unit tests
-        run: bash ./scripts/test.sh
+        run: ./scripts/test.sh
+
+  test-linux-sanitizers:
+    name: Test (Linux ASan/UBSan)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build & run CollkalTests with ASan/UBSan
+        run: |
+          g++ -std=c++20 -O1 -g -Wall -Wextra -Werror \
+            -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -pthread -Icpp/include cpp/tests/collkal_tests.cpp \
+            -o /tmp/CollkalTestsAsan
+          UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 /tmp/CollkalTestsAsan
 
   test-macos:
     name: Test (macOS)
@@ -49,7 +62,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Run C++20 & Python unit tests
-        run: bash ./scripts/test.sh
+        run: ./scripts/test.sh
 
   example-macos:
     name: Example (macOS)
@@ -60,7 +73,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Run C++20 & Python examples
-        run: bash ./scripts/example.sh
+        run: ./scripts/example.sh
 
   example-linux:
     name: Example (Linux)
@@ -71,7 +84,23 @@ jobs:
         with:
           python-version: '3.12'
       - name: Run C++20 & Python examples
-        run: bash ./scripts/example.sh
+        run: ./scripts/example.sh
+
+  web-check:
+    name: Web (TypeScript + Vite)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+      - name: Install dependencies
+        run: npm ci
+      - name: Type-check
+        run: npm run lint
+      - name: Build web bundle
+        run: npm run build
 
   macos-aggregate:
     name: macOS (build + test)
@@ -87,24 +116,24 @@ jobs:
 
   linux-aggregate:
     name: Linux (build + test)
-    needs: [build-linux, test-linux, example-linux]
+    needs: [build-linux, test-linux, test-linux-sanitizers, example-linux]
     if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Check Linux job statuses
         run: |
-          if [[ "${{ needs.build-linux.result }}" != "success" || "${{ needs.test-linux.result }}" != "success" || "${{ needs.example-linux.result }}" != "success" ]]; then
+          if [[ "${{ needs.build-linux.result }}" != "success" || "${{ needs.test-linux.result }}" != "success" || "${{ needs.test-linux-sanitizers.result }}" != "success" || "${{ needs.example-linux.result }}" != "success" ]]; then
             exit 1
           fi
 
   ci:
     name: CI
-    needs: [macos-aggregate, linux-aggregate]
+    needs: [macos-aggregate, linux-aggregate, web-check]
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - name: Check OS aggregators
+      - name: Check OS aggregators and web check
         run: |
-          if [[ "${{ needs.macos-aggregate.result }}" != "success" || "${{ needs.linux-aggregate.result }}" != "success" ]]; then
+          if [[ "${{ needs.macos-aggregate.result }}" != "success" || "${{ needs.linux-aggregate.result }}" != "success" || "${{ needs.web-check.result }}" != "success" ]]; then
             exit 1
           fi

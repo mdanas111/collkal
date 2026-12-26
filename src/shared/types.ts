@@ -235,10 +235,14 @@ export interface BenchmarkResult {
   config: BenchmarkConfig;
   hnswBuildMs: number;
   flatAvgMs: number;
+  flatP50Ms: number;
   flatP95Ms: number;
+  flatP99Ms: number;
   flatQps: number;
   hnswAvgMs: number;
+  hnswP50Ms: number;
   hnswP95Ms: number;
+  hnswP99Ms: number;
   hnswQps: number;
   speedup: number;
   recallAtK: number;

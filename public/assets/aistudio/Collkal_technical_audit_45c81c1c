@@ -1,0 +1,83 @@
+﻿Collkal technical audit
+Prepared by Claude · 23 December 2026 · repository mdanas111/collkal at commit 50d0bbe
+Verdict
+Collkal is not yet safe to hold data anyone cares about, and the README claims more than the code does. The existing tests pass, but targeted tests found ways to lose, corrupt or expose data. The core problems are fixable. Fix them before adding any feature.
+Critical: data loss and exposure
+C1. Python WAL rewrite can erase the whole log
+Every upsert and delete reopens wal.log in "w" mode, which truncates it, then rewrites all records (engine.py, _write_wal; the same pattern is in workbench.py).
+Reproduced: I ran 20 kill -9 trials under strict durability. In 4 of them every acknowledged write was lost (for example 729 acknowledged, 0 recovered).
+Fix: open in append mode, write only the new record, then fsync. Rewrite only through a temp file and os.replace.
+C2. Opening a Python database from C++ destroys it
+The two engines use different WAL line formats and different segment file names (IDS.json in Python, IDS.bin in C++).
+Reproduced: Python wrote 1 point. C++ opened the folder, reported 0 points and no error, and rewrote the WAL to 0 bytes. Python then also saw 0 points. In the other direction, Python fails with FileNotFoundError on a sealed C++ database.
+Fix: write one format spec and follow it in every engine. Never truncate a log because its records are unrecognised; fail closed.
+C3. C++ ignores write errors
+write_text_atomic never checks the stream after writing, then renames the temp file over the good one.
+Reproduced: with a file size limit standing in for a full disk, 50 further upserts raised no error. Memory held 100 points; reopening gave 55.
+Fix: check every write, flush, fsync and close. Throw before the rename. Also fsync the parent directory after renames.
+C4. Workbench API is open to the network and to other websites
+server.ts listens on 0.0.0.0 with no authentication. The Python backend parses JSON whatever the Content-Type, and does not check Origin.
+Reproduced: a POST with Origin: https://evil.example and text/plain created a collection (HTTP 201). A web page you visit could send the same kind of request to localhost:3000, including point deletes. The response to my request also carried the contents of storage files.
+Fix: bind to 127.0.0.1 by default, require a token, require application/json, check Origin and Host, and drop file contents from state responses.
+High: correctness
+ID
+	Finding
+	Evidence
+	Fix
+	H1
+	C++ HNSW recall is very low on clustered data
+	Recall@10 of 0.50 (10,000 vectors, 32 dimensions, 50 clusters, against exact search). Raising ef to 512 did not help
+	Likely cause: neighbours are picked purely by distance, which can disconnect clusters. Use the diversity heuristic from the HNSW paper and add a recall test in CI
+	H2
+	IDs containing a newline corrupt C++ segments
+	Saved IDs a\nb and z; reload returned three points: a, z, b
+	Length-prefix or escape all strings
+	H3
+	Python never verifies most checksums
+	Edited a WAL value and a sealed payload; both loaded silently
+	Verify WAL, ID, payload and tombstone CRCs on load
+	H4
+	No protection against two writers
+	Two handles on one folder: one acknowledged point disappeared. The C++ core has no mutex
+	File lock per database, plus a documented threading model
+	H5
+	NaN vectors are accepted by Python
+	A NaN point appeared in results with distance nan
+	Reject non-finite values on upsert and search
+	H6
+	WAL writes get slower as the log grows
+	1,000 upserts took 1.9 s; 3,000 took 14.2 s
+	Append only (same fix as C1); seal automatically by size
+	README claims that do not match the code
+Claim
+	What the code does
+	HNSW in Python
+	The library class CollkalDatabase only does exact search and has no index option. HNSW is used by the separate workbench engine
+	Node.js engine NodeCollkalDatabase
+	Nothing imports it from outside its own file. The web server runs a Python backend
+	close() fsyncs at every durability level
+	Python close() only clears a dictionary
+	Segments flush on size thresholds
+	I saw no threshold in either core upsert path
+	Segment files are .bin
+	Python writes IDS.json, PAYLOAD.json and TOMBSTONES.json
+	./scripts/test.sh
+	All four scripts are committed without the executable bit, so this fails with Permission denied. CI hides it by using bash
+	Architecture
+* Too many engines. There are four storage implementations: C++, Python engine.py, Python workbench.py and TypeScript. Every bug must be fixed up to four times. Keep the C++ core, bind it to Python, and delete the rest.
+* Unconnected modules. IVF, LSH, KD-tree, RP-tree, sharding, quantization, compression, multivector, cache, planner and versioning are not used by the C++ or Python core collection. Reviewers may read this as breadth without depth. Move them to experimental/ or remove them.
+* HNSW is not persisted. It lives in memory and is rebuilt from the data on open.
+* Large files. collkal.hpp (about 1,500 lines) holds JSON handling, storage, index and database together. Split it, and use a real JSON library in place of string extraction.
+Testing and CI
+* What passes: all four C++ test binaries, 29 Python tests, the TypeScript type check, the web build, and npm audit with no known vulnerabilities.
+* What is missing: CI runs no type check or web build, no crash, fault-injection or cross-engine tests, no sanitizers and no recall threshold.
+* Add first: turn C1, C2, C3, H1 and H2 into failing tests, then fix them.
+Order of work
+1. Stop the data loss: C1, C2, C3, with regression tests.
+2. Close the server: C4.
+3. Make the README true: remove claims that are not implemented and fix script permissions. This takes little effort and matters a lot to reviewers.
+4. Consolidate to one core, then fix H1 to H6 once.
+5. Publish benchmarks, and only then add features such as persisted HNSW, SIMD and quantization.
+Scope and limits
+I read the main persistence, search and server code and ran tests on Linux with GCC 13 and Python 3.12. I did not review the React components or most ancillary modules line by line, and did not test CUDA, macOS, or real power loss. I changed nothing in the repository.
+ /

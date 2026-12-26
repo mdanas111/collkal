@@ -19,8 +19,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None  # type: ignore[assignment]
+
 STORAGE_FORMAT_VERSION = 1
+PYTHON_ENGINE_FORMAT = "python-json-v1"
+DEFAULT_MUTABLE_MAX_POINTS = 10000
 SAFE_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$")
+CPP_WAL_LINE_RE = re.compile(r"^\d+\|[UD]\t")
 STOP_WORDS = {
     "the", "and", "for", "with", "that", "this", "from", "into", "are", "was",
     "were", "has", "have", "had", "not", "but", "can", "will", "all", "any",
@@ -90,11 +98,22 @@ def embed_text(text: str, dimension: int = 64) -> list[float]:
     return [x * inv for x in vec]
 
 
+def _validate_finite_vector(vector: list[float], label: str = "vector") -> list[float]:
+    out: list[float] = []
+    for x in vector:
+        fx = float(x)
+        if not math.isfinite(fx):
+            raise CollkalError("invalidArgument", f"Non-finite value ({fx}) in {label} is not allowed")
+        out.append(fx)
+    return out
+
+
 def _normalize_vector(vector: list[float]) -> list[float]:
-    norm = math.sqrt(sum(x * x for x in vector))
-    if norm == 0.0:
+    vec = _validate_finite_vector(vector)
+    norm = math.sqrt(sum(x * x for x in vec))
+    if norm == 0.0 or not math.isfinite(norm):
         raise CollkalError("zeroVectorNotAllowed", "Zero vector cannot be L2-normalized")
-    return [x / norm for x in vector]
+    return [x / norm for x in vec]
 
 
 def _compute_distance(a: list[float], b: list[float], metric: str) -> float:
@@ -172,15 +191,89 @@ def _matches_filter(payload: dict[str, Any], flt: dict[str, Any] | None) -> bool
     return all(check(c) for c in conditions)
 
 
-def _write_json_atomic(path: Path, data: Any, sync: bool = True) -> None:
+def _fsync_dir(dir_path: Path) -> None:
+    if os.name != "posix":
+        return
+    try:
+        fd = os.open(str(dir_path), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _write_text_atomic(path: Path, text: str, sync: bool = True) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(f"{path.suffix}.tmp.{os.getpid()}")
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(data, fh, indent=2)
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            if sync:
+                os.fsync(fh.fileno())
+        os.replace(tmp, path)
+        if sync:
+            _fsync_dir(path.parent)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _write_json_atomic(path: Path, data: Any, sync: bool = True) -> None:
+    _write_text_atomic(path, json.dumps(data, indent=2), sync=sync)
+
+
+def _append_wal_lines(path: Path, lines: list[str], sync: bool = True) -> None:
+    if not lines:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    existed = path.exists()
+    payload = "".join(f"{line}\n" for line in lines)
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(payload)
         fh.flush()
         if sync:
             os.fsync(fh.fileno())
-    os.replace(tmp, path)
+    if sync and not existed:
+        _fsync_dir(path.parent)
+
+
+def _replace_wal_atomic(path: Path, lines: list[str], sync: bool = True) -> None:
+    text = ("".join(f"{line}\n" for line in lines)) if lines else ""
+    _write_text_atomic(path, text, sync=sync)
+
+
+def _fsync_file(path: Path) -> None:
+    if not path.exists():
+        return
+    with open(path, "rb+") as fh:
+        os.fsync(fh.fileno())
+
+
+def _canonical_wal_crc(rec: dict[str, Any]) -> int:
+    body = {k: v for k, v in rec.items() if k != "crc32"}
+    return _crc32_str(json.dumps(body, sort_keys=True))
+
+
+def _verify_json_crc(raw_text: str, parsed: Any, expected_crc: Any, label: str) -> None:
+    if expected_crc is None:
+        return
+    expected = int(expected_crc) & 0xFFFFFFFF
+    candidates = {
+        _crc32_str(raw_text),
+        _crc32_str(json.dumps(parsed)),
+        _crc32_str(json.dumps(parsed, separators=(",", ":"))),
+        _crc32_str(json.dumps(parsed, indent=2)),
+    }
+    if expected not in candidates:
+        raise CollkalError("corrupted", f"CRC-32 mismatch on {label}")
 
 
 def _write_vectors_bin_atomic(path: Path, flat_floats: list[float]) -> tuple[int, int]:
@@ -189,11 +282,19 @@ def _write_vectors_bin_atomic(path: Path, flat_floats: list[float]) -> tuple[int
     crc = _crc32_bytes(raw)
     payload = raw + struct.pack("<I", crc)
     tmp = path.with_suffix(f"{path.suffix}.tmp.{os.getpid()}")
-    with open(tmp, "wb") as fh:
-        fh.write(payload)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, path)
+    try:
+        with open(tmp, "wb") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+        _fsync_dir(path.parent)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return crc, len(payload)
 
 
@@ -226,6 +327,7 @@ class CollkalCollection:
         normalize_vectors: bool = True,
         durability: str = "strict",
         next_segment_id: int = 1,
+        mutable_segment_max_points: int = DEFAULT_MUTABLE_MAX_POINTS,
     ) -> None:
         if not SAFE_NAME_RE.match(name) or ".." in name:
             raise CollkalError("invalidArgument", f"Unsafe collection name: {name}")
@@ -236,6 +338,7 @@ class CollkalCollection:
         self.normalize_vectors = normalize_vectors
         self.durability = durability
         self.next_segment_id = next_segment_id
+        self.mutable_segment_max_points = max(0, int(mutable_segment_max_points))
 
         self.dir = root / "collections" / name
         self.wal_path = self.dir / "wal" / "wal.log"
@@ -266,10 +369,25 @@ class CollkalCollection:
 
         for seg_id in self.manifest.get("segmentIds", []):
             sdir = self._seg_dir(seg_id)
+            if (sdir / "IDS.bin").exists() and not (sdir / "IDS.json").exists():
+                raise CollkalError(
+                    "incompatibleFormat",
+                    f"Segment seg-{seg_id:06d} uses the C++ line-oriented format (IDS.bin), "
+                    "which cannot be opened by the Python JSON segment reader.",
+                )
             meta = json.loads((sdir / "SEGMENT_META.json").read_text(encoding="utf-8"))
-            ids = json.loads((sdir / "IDS.json").read_text(encoding="utf-8"))
-            payloads = json.loads((sdir / "PAYLOAD.json").read_text(encoding="utf-8"))
-            tombstones = json.loads((sdir / "TOMBSTONES.json").read_text(encoding="utf-8"))
+            ids_raw = (sdir / "IDS.json").read_text(encoding="utf-8")
+            pay_raw = (sdir / "PAYLOAD.json").read_text(encoding="utf-8")
+            tomb_raw = (sdir / "TOMBSTONES.json").read_text(encoding="utf-8")
+
+            ids = json.loads(ids_raw)
+            payloads = json.loads(pay_raw)
+            tombstones = json.loads(tomb_raw)
+
+            _verify_json_crc(ids_raw, ids, meta.get("idsCrc32"), f"seg-{seg_id:06d}/IDS.json")
+            _verify_json_crc(pay_raw, payloads, meta.get("payloadsCrc32"), f"seg-{seg_id:06d}/PAYLOAD.json")
+            _verify_json_crc(tomb_raw, tombstones, meta.get("tombstonesCrc32"), f"seg-{seg_id:06d}/TOMBSTONES.json")
+
             vectors = _read_vectors_bin(
                 sdir / "VECTORS.bin",
                 meta["vectorsCrc32"],
@@ -295,31 +413,58 @@ class CollkalCollection:
     def _replay_wal(self) -> None:
         if not self.wal_path.exists():
             return
+        raw_content = self.wal_path.read_text(encoding="utf-8")
+        raw_lines = raw_content.splitlines(keepends=True)
         valid: list[dict[str, Any]] = []
+        valid_lines: list[str] = []
         truncated = False
-        for line in self.wal_path.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
+        non_empty_seen = 0
+
+        for idx, raw_line in enumerate(raw_lines):
+            has_newline = raw_line.endswith("\n") or raw_line.endswith("\r")
+            line = raw_line.strip()
             if not line:
                 continue
+            non_empty_seen += 1
+            if CPP_WAL_LINE_RE.match(line):
+                raise CollkalError(
+                    "incompatibleFormat",
+                    "WAL uses the C++ TSV format; refusing to truncate or load it from the Python engine.",
+                )
             try:
                 rec = json.loads(line)
-                if rec.get("kind") == "corruptedTail":
+            except json.JSONDecodeError:
+                is_last = idx == len(raw_lines) - 1
+                if is_last or not has_newline:
                     truncated = True
                     break
-                valid.append(rec)
-            except json.JSONDecodeError:
+                raise CollkalError("corrupted", f"Corrupted WAL record on line {idx + 1}")
+            if not isinstance(rec, dict):
+                if idx == len(raw_lines) - 1:
+                    truncated = True
+                    break
+                raise CollkalError("corrupted", f"Invalid WAL record type on line {idx + 1}")
+            if rec.get("kind") == "corruptedTail":
                 truncated = True
                 break
+            stored_crc = rec.get("crc32")
+            if stored_crc is not None:
+                expected_crc = int(stored_crc) & 0xFFFFFFFF
+                if _canonical_wal_crc(rec) != expected_crc:
+                    raise CollkalError("corrupted", f"WAL CRC-32 mismatch on line {idx + 1}")
+            valid.append(rec)
+            valid_lines.append(line)
 
         if truncated:
-            self._write_wal([json.dumps(r) for r in valid], sync=True)
+            _replace_wal_atomic(self.wal_path, valid_lines, sync=True)
 
-        self.wal_lines = [json.dumps(r) for r in valid]
+        self.wal_lines = valid_lines
         for rec in valid:
             kind = rec.get("kind")
             if kind == "upsert":
                 pid = rec["id"]
-                self.mutable[pid] = (list(rec["vector"]), dict(rec.get("payload", {})))
+                vec = _validate_finite_vector(list(rec["vector"]), f"WAL upsert '{pid}'")
+                self.mutable[pid] = (vec, dict(rec.get("payload", {})))
                 self.id_index[pid] = ("mutable", 0, 0)
                 self.epoch_tombstones.discard(pid)
             elif kind == "delete":
@@ -327,13 +472,13 @@ class CollkalCollection:
                     self._apply_delete_mem(pid)
 
     def _write_wal(self, lines: list[str], sync: bool) -> None:
-        self.wal_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.wal_path, "w", encoding="utf-8") as fh:
-            if lines:
-                fh.write("\n".join(lines) + "\n")
-            fh.flush()
-            if sync:
-                os.fsync(fh.fileno())
+        _replace_wal_atomic(self.wal_path, lines, sync=sync)
+
+    def _append_wal(self, new_lines: list[str], sync: bool) -> None:
+        _append_wal_lines(self.wal_path, new_lines, sync=sync)
+
+    def fsync_wal(self) -> None:
+        _fsync_file(self.wal_path)
 
     def _apply_delete_mem(self, pid: str) -> None:
         self.id_index.pop(pid, None)
@@ -345,6 +490,8 @@ class CollkalCollection:
         if not points:
             return
         now_ms = int(time.time() * 1000)
+        new_lines: list[str] = []
+        staged: list[tuple[str, list[float], dict[str, Any]]] = []
         for pt in points:
             if not pt.id:
                 raise CollkalError("invalidPointID", "Point ID cannot be empty")
@@ -353,7 +500,8 @@ class CollkalCollection:
                     "invalidDimension",
                     f"Expected dimension {self.dimension}, got {len(pt.vector)}",
                 )
-            vec = _normalize_vector(pt.vector) if self.normalize_vectors else list(pt.vector)
+            finite = _validate_finite_vector(pt.vector, f"point '{pt.id}'")
+            vec = _normalize_vector(finite) if self.normalize_vectors else finite
             rec = {
                 "kind": "upsert",
                 "id": pt.id,
@@ -361,13 +509,19 @@ class CollkalCollection:
                 "payload": pt.payload,
                 "timestamp": now_ms,
             }
-            rec["crc32"] = _crc32_str(json.dumps(rec, sort_keys=True))
-            self.wal_lines.append(json.dumps(rec))
-            self.mutable[pt.id] = (vec, dict(pt.payload))
-            self.id_index[pt.id] = ("mutable", 0, 0)
-            self.epoch_tombstones.discard(pt.id)
+            rec["crc32"] = _canonical_wal_crc(rec)
+            new_lines.append(json.dumps(rec))
+            staged.append((pt.id, vec, dict(pt.payload)))
 
-        self._write_wal(self.wal_lines, sync=(self.durability == "strict"))
+        self._append_wal(new_lines, sync=(self.durability == "strict"))
+        self.wal_lines.extend(new_lines)
+        for pid, vec, pay in staged:
+            self.mutable[pid] = (vec, pay)
+            self.id_index[pid] = ("mutable", 0, 0)
+            self.epoch_tombstones.discard(pid)
+
+        if self.mutable_segment_max_points > 0 and len(self.mutable) >= self.mutable_segment_max_points:
+            self.seal()
 
     def delete(self, ids: list[str]) -> None:
         if not ids:
@@ -377,9 +531,10 @@ class CollkalCollection:
             "ids": list(ids),
             "timestamp": int(time.time() * 1000),
         }
-        rec["crc32"] = _crc32_str(json.dumps(rec, sort_keys=True))
-        self.wal_lines.append(json.dumps(rec))
-        self._write_wal(self.wal_lines, sync=(self.durability == "strict"))
+        rec["crc32"] = _canonical_wal_crc(rec)
+        line = json.dumps(rec)
+        self._append_wal([line], sync=(self.durability == "strict"))
+        self.wal_lines.append(line)
         for pid in ids:
             self._apply_delete_mem(pid)
 
@@ -424,7 +579,8 @@ class CollkalCollection:
                     "invalidDimension",
                     f"Expected query dimension {self.dimension}, got {len(vector)}",
                 )
-            query = _normalize_vector(vector) if self.normalize_vectors else list(vector)
+            finite = _validate_finite_vector(vector, "query vector")
+            query = _normalize_vector(finite) if self.normalize_vectors else finite
 
         hits: list[ScoredPoint] = []
         for pid in self.id_index:
@@ -466,20 +622,24 @@ class CollkalCollection:
 
         sdir = self._seg_dir(seg_id)
         vec_crc, vec_bytes = _write_vectors_bin_atomic(sdir / "VECTORS.bin", flat)
-        _write_json_atomic(sdir / "IDS.json", ids)
-        _write_json_atomic(sdir / "PAYLOAD.json", payloads)
-        _write_json_atomic(sdir / "TOMBSTONES.json", tombstones)
+        ids_text = json.dumps(ids, indent=2)
+        pay_text = json.dumps(payloads, indent=2)
+        tomb_text = json.dumps(tombstones, indent=2)
+        _write_text_atomic(sdir / "IDS.json", ids_text)
+        _write_text_atomic(sdir / "PAYLOAD.json", pay_text)
+        _write_text_atomic(sdir / "TOMBSTONES.json", tomb_text)
 
         meta = {
             "formatVersion": STORAGE_FORMAT_VERSION,
+            "engineFormat": PYTHON_ENGINE_FORMAT,
             "segmentId": seg_id,
             "dimension": self.dimension,
             "rowCount": len(ids),
             "index": "flat",
             "vectorsCrc32": vec_crc,
-            "idsCrc32": _crc32_str(json.dumps(ids)),
-            "payloadsCrc32": _crc32_str(json.dumps(payloads)),
-            "tombstonesCrc32": _crc32_str(json.dumps(tombstones)),
+            "idsCrc32": _crc32_str(ids_text),
+            "payloadsCrc32": _crc32_str(pay_text),
+            "tombstonesCrc32": _crc32_str(tomb_text),
             "vectorBytes": vec_bytes,
         }
         _write_json_atomic(sdir / "SEGMENT_META.json", meta)
@@ -490,7 +650,7 @@ class CollkalCollection:
         _write_json_atomic(self.manifest_path, self.manifest)
 
         self.wal_lines = []
-        self._write_wal([], sync=True)
+        _replace_wal_atomic(self.wal_path, [], sync=True)
 
         self.sealed.append(
             {
@@ -537,20 +697,24 @@ class CollkalCollection:
 
         sdir = self._seg_dir(new_seg_id)
         vec_crc, vec_bytes = _write_vectors_bin_atomic(sdir / "VECTORS.bin", flat)
-        _write_json_atomic(sdir / "IDS.json", ids)
-        _write_json_atomic(sdir / "PAYLOAD.json", payloads)
-        _write_json_atomic(sdir / "TOMBSTONES.json", [])
+        ids_text = json.dumps(ids, indent=2)
+        pay_text = json.dumps(payloads, indent=2)
+        tomb_text = json.dumps([], indent=2)
+        _write_text_atomic(sdir / "IDS.json", ids_text)
+        _write_text_atomic(sdir / "PAYLOAD.json", pay_text)
+        _write_text_atomic(sdir / "TOMBSTONES.json", tomb_text)
 
         meta = {
             "formatVersion": STORAGE_FORMAT_VERSION,
+            "engineFormat": PYTHON_ENGINE_FORMAT,
             "segmentId": new_seg_id,
             "dimension": self.dimension,
             "rowCount": len(ids),
             "index": "flat",
             "vectorsCrc32": vec_crc,
-            "idsCrc32": _crc32_str(json.dumps(ids)),
-            "payloadsCrc32": _crc32_str(json.dumps(payloads)),
-            "tombstonesCrc32": _crc32_str(json.dumps([])),
+            "idsCrc32": _crc32_str(ids_text),
+            "payloadsCrc32": _crc32_str(pay_text),
+            "tombstonesCrc32": _crc32_str(tomb_text),
             "vectorBytes": vec_bytes,
         }
         _write_json_atomic(sdir / "SEGMENT_META.json", meta)
@@ -610,44 +774,102 @@ class CollkalCollection:
 class CollkalDatabase:
     """Multi-collection embedded vector database for Python."""
 
-    def __init__(self, root_path: str | Path, durability: str = "strict") -> None:
+    def __init__(
+        self,
+        root_path: str | Path,
+        durability: str = "strict",
+        mutable_segment_max_points: int = DEFAULT_MUTABLE_MAX_POINTS,
+    ) -> None:
         self.root = Path(root_path).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.durability = durability
+        self.mutable_segment_max_points = max(0, int(mutable_segment_max_points))
         self.db_meta_path = self.root / "DB_META.json"
         self.catalog_path = self.root / "CATALOG.json"
+        self._lock_path = self.root / ".collkal.lock"
+        self._lock_fd: int | None = None
         self._collections: dict[str, CollkalCollection] = {}
+        self._closed = False
 
-        if self.db_meta_path.exists() and self.catalog_path.exists():
-            db_meta = json.loads(self.db_meta_path.read_text(encoding="utf-8"))
-            self.durability = db_meta.get("config", {}).get("durability", durability)
-            catalog = json.loads(self.catalog_path.read_text(encoding="utf-8"))
-            for name in catalog.get("collections", {}):
-                meta = json.loads(
-                    (self.root / "collections" / name / "COLL_META.json").read_text(encoding="utf-8")
+        self._acquire_lock()
+        try:
+            if self.db_meta_path.exists() and self.catalog_path.exists():
+                db_meta = json.loads(self.db_meta_path.read_text(encoding="utf-8"))
+                fmt = db_meta.get("engineFormat")
+                if fmt and fmt != PYTHON_ENGINE_FORMAT:
+                    raise CollkalError(
+                        "incompatibleFormat",
+                        f"Database uses '{fmt}' format; refusing to open with '{PYTHON_ENGINE_FORMAT}' engine.",
+                    )
+                catalog = json.loads(self.catalog_path.read_text(encoding="utf-8"))
+                if isinstance(catalog.get("collections"), list):
+                    raise CollkalError(
+                        "incompatibleFormat",
+                        "CATALOG.json uses the C++ array format; refusing to open with the Python engine.",
+                    )
+                self.durability = db_meta.get("config", {}).get("durability", durability)
+                for name in catalog.get("collections", {}):
+                    meta = json.loads(
+                        (self.root / "collections" / name / "COLL_META.json").read_text(encoding="utf-8")
+                    )
+                    cfg = meta["config"]
+                    self._collections[name] = CollkalCollection(
+                        root=self.root,
+                        name=name,
+                        dimension=cfg["dimension"],
+                        metric=cfg["metric"],
+                        normalize_vectors=cfg.get("normalizeVectors", True),
+                        durability=self.durability,
+                        next_segment_id=meta.get("nextSegmentId", 1),
+                        mutable_segment_max_points=self.mutable_segment_max_points,
+                    )
+            else:
+                _write_json_atomic(
+                    self.db_meta_path,
+                    {
+                        "formatVersion": STORAGE_FORMAT_VERSION,
+                        "engineFormat": PYTHON_ENGINE_FORMAT,
+                        "config": {
+                            "durability": self.durability,
+                            "compute": "cpu",
+                            "mutableSegmentMaxPoints": self.mutable_segment_max_points,
+                        },
+                    },
                 )
-                cfg = meta["config"]
-                self._collections[name] = CollkalCollection(
-                    root=self.root,
-                    name=name,
-                    dimension=cfg["dimension"],
-                    metric=cfg["metric"],
-                    normalize_vectors=cfg.get("normalizeVectors", True),
-                    durability=self.durability,
-                    next_segment_id=meta.get("nextSegmentId", 1),
+                _write_json_atomic(
+                    self.catalog_path,
+                    {
+                        "formatVersion": STORAGE_FORMAT_VERSION,
+                        "engineFormat": PYTHON_ENGINE_FORMAT,
+                        "collections": {},
+                    },
                 )
-        else:
-            _write_json_atomic(
-                self.db_meta_path,
-                {
-                    "formatVersion": STORAGE_FORMAT_VERSION,
-                    "config": {"durability": self.durability, "compute": "cpu"},
-                },
-            )
-            _write_json_atomic(
-                self.catalog_path,
-                {"formatVersion": STORAGE_FORMAT_VERSION, "collections": {}},
-            )
+        except Exception:
+            self._release_lock()
+            raise
+
+    def _acquire_lock(self) -> None:
+        if fcntl is None:
+            return
+        fd = os.open(str(self._lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            os.close(fd)
+            raise CollkalError("locked", f"Database at '{self.root}' is already open by another writer") from exc
+        self._lock_fd = fd
+
+    def _release_lock(self) -> None:
+        if self._lock_fd is None:
+            return
+        try:
+            if fcntl is not None:
+                fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
+        finally:
+            try:
+                os.close(self._lock_fd)
+            finally:
+                self._lock_fd = None
 
     def create_collection(
         self,
@@ -656,6 +878,8 @@ class CollkalDatabase:
         metric: str = "cosine",
         normalize_vectors: bool = True,
     ) -> CollkalCollection:
+        if self._closed:
+            raise CollkalError("closed", "Database is closed")
         if name in self._collections:
             raise CollkalError("collectionExists", f"Collection '{name}' already exists")
         coll = CollkalCollection(
@@ -665,6 +889,7 @@ class CollkalDatabase:
             metric=metric,
             normalize_vectors=normalize_vectors,
             durability=self.durability,
+            mutable_segment_max_points=self.mutable_segment_max_points,
         )
         coll._persist_meta()
         self._collections[name] = coll
@@ -675,12 +900,24 @@ class CollkalDatabase:
         return coll
 
     def collection(self, name: str) -> CollkalCollection:
+        if self._closed:
+            raise CollkalError("closed", "Database is closed")
         if name not in self._collections:
             raise CollkalError("collectionNotFound", f"Collection '{name}' not found")
         return self._collections[name]
 
     def list_collections(self) -> list[str]:
+        if self._closed:
+            raise CollkalError("closed", "Database is closed")
         return sorted(self._collections.keys())
 
     def close(self) -> None:
-        self._collections.clear()
+        if self._closed:
+            return
+        try:
+            for coll in self._collections.values():
+                coll.fsync_wal()
+        finally:
+            self._collections.clear()
+            self._closed = True
+            self._release_lock()

@@ -8,20 +8,23 @@ in **Python**, **C++**, and full-stack Node.js / TypeScript applications.
 
 ## Status
 
-- Multi-collection `Database` API (`collkal::Database` in C++20, `CollkalDatabase` in Python 3, `NodeCollkalDatabase` in Node.js) with **exact** (`flat`) and **HNSW** approximate search
-- Metrics: Euclidean (L2 / L2²), inner product, cosine
+- Multi-collection `Database` API:
+  - **C++20** (`collkal::Database`): **exact (`flat`)** and **HNSW** approximate search (Algorithm 4 heuristic neighbor selection with `keepPrunedConnections=true`; graph is held in memory and rebuilt on open)
+  - **Python 3** (`CollkalDatabase`): **exact (`flat`)** search (`HNSW` is available in the **Workbench** engine `python/collkal/workbench.py` and in the C++20 engine, with standalone modules under `python/collkal/` wired into the Lab tab)
+  - **Legacy TypeScript** (`src/engine/`): `NodeCollkalDatabase` remains in the repository as an unused legacy module; the active browser workbench routes `/api/*` through `server.ts` to the Python workbench backend
+- Metrics: Euclidean (L2 / L2²), inner product (negated so smaller = closer), cosine
 - Optional on-disk root when you open with a directory path:
   catalog metadata (`DB_META.json`, `CATALOG.json`, `collections/<name>/COLL_META.json`)
-  plus per-collection **WAL** (`wal/wal.log`) so upserts/deletes survive reopen
-- **Durability levels** (`relaxed` / `balanced` default / `strict`): control when the WAL is fsynced; `checkpoint()` and clean `close()` fsync for all levels
-- **Seal**: `checkpoint()` / `seal()` / size thresholds flush the mutable overlay to a new
-  sealed segment (`VECTORS.bin` / `IDS.bin` / `PAYLOAD.bin` / `TOMBSTONES.bin` +
-  `SEGMENT_META.json`), atomically append it to `MANIFEST.json`, and reclaim the WAL
-- **Search & Compaction**: Search merges top-k across sealed segments + the mutable overlay
-  (last write wins; tombstones hide deleted sealed ids); `compact()` merges sealed segments and strips tombstones in C++20, Python 3, and Node.js
-- **Recovery** on open: torn WAL tails are truncated; segment directories not listed
-  in `MANIFEST.json` are ignored and removed; leftover `*.tmp` publish files are
-  discarded; checksum failure on a listed segment file fails closed (`corrupted`)
+  plus per-collection **append-only WAL** (`wal/wal.log`) so upserts/deletes survive reopen
+- **Cross-engine format isolation**: C++20 and Python 3 use distinct on-disk formats and fail closed (`incompatibleFormat`) rather than truncating or modifying files written by the other engine:
+  - C++20: `engineFormat: "cpp-tsv-v1"` with escaped TSV WAL lines and `VECTORS.bin` / `IDS.bin` / `PAYLOAD.bin` / `TOMBSTONES.bin`
+  - Python 3: `engineFormat: "python-json-v1"` with canonical JSON-lines WAL and `VECTORS.bin` / `IDS.json` / `PAYLOAD.json` / `TOMBSTONES.json`
+- **Durability levels** (`relaxed` / `balanced` default / `strict`): control when the append-only WAL is fsynced; `checkpoint()` and clean `close()` fsync for all levels
+- **Concurrency & locking**: Advisory exclusive file lock (`.collkal.lock` via `flock`) rejects a second writer on the same directory (`locked`) until the first calls `close()`. C++20 `Collection` and `Database` also guard internal state with `std::shared_mutex` / `std::mutex`.
+- **Seal & Auto-seal**: `checkpoint()` / `seal()` / `mutable_segment_max_points` (default `10000`) flush the mutable overlay to a new sealed segment, fsync files and parent directories, atomically append it to `MANIFEST.json`, and atomically replace/clear the WAL
+- **Validation & Integrity**: Non-finite (`NaN`/`Inf`) vector entries are rejected on upsert and search. Checksums (IEEE CRC-32) are verified on load/replay for `VECTORS.bin`, IDs, payloads, tombstones, and WAL records; any checksum mismatch fails closed (`corrupted`)
+- **Search & Compaction**: Search merges top-k across sealed segments + the mutable overlay (last write wins; tombstones hide deleted sealed ids); `compact()` merges sealed segments and strips tombstones in C++20 and Python 3
+- **Recovery** on open: torn WAL tails are truncated atomically (only for recognized engine-format logs); segment directories not listed in `MANIFEST.json` are ignored and removed; leftover `*.tmp` publish files are discarded
 - **GPU Acceleration** (optional, with automatic CPU fallback):
   - **Browser WebGPU**: WGSL compute shaders (`src/engine/gpu.ts`) for `l2`, `l2Squared`, `innerProduct`, and `cosine` batch distance scans in the Benchmark workbench
   - **C++20 CUDA**: Optional NVIDIA CUDA kernel (`cpp/src/cuda_distance.cu`, enable via `cmake -DCOLLKAL_ENABLE_CUDA=ON`) dispatched automatically from `collkal::Collection::search` for sealed segments
@@ -29,7 +32,7 @@ in **Python**, **C++**, and full-stack Node.js / TypeScript applications.
 
 ## Requirements
 
-- **Python**: Python 3.10+ (uses standard library `zlib`, `struct`, `json`, `os.fsync` — zero third-party pip dependencies)
+- **Python**: Python 3.10+ (uses standard library `zlib`, `struct`, `json`, `fcntl`, `os.fsync` — zero third-party pip dependencies)
 - **C++**: C++20 compiler (`g++` 11+ or `clang++` 14+) and optional **CMake** 3.16+ (CRC-32 is built into `<collkal/collkal.hpp>` with zero external headers required)
 - **Full-Stack Web Workbench (optional)**: Node.js 20+ for the Express + Vite server (`npm run dev`)
 
@@ -47,7 +50,7 @@ Checks are **separate** so CI and local commits stay fast and modular.
 
 | Script | What |
 | --- | --- |
-| `./scripts/test.sh` | **Unit tests only** (C++20 `CollkalTests` + Python `unittest`). **Required before every commit.** |
+| `./scripts/test.sh` | **Unit tests only** (C++20 `CollkalTests` suite + `collkal_cli gpu` + Python `unittest`). **Required before every commit.** |
 | `./scripts/build.sh` | C++20 header/library build & Python bytecode compile (debug). `--release` builds with `-O3 -DNDEBUG`. Does **not** run examples. |
 | `./scripts/example.sh` | Sample C++20 & Python 3 QuickStart executables (`CollkalExample` and `python/examples/quickstart.py`). |
 | `./scripts/check.sh` | Local convenience: build `--release`, then tests, then examples (same three scripts, in order). |
@@ -67,11 +70,13 @@ Pull requests and pushes to `main` run [`.github/workflows/ci.yml`](.github/work
 | Build (macOS) | `macos-15` + Clang / Python 3.12 | `./scripts/build.sh --release` |
 | Build (Linux) | `ubuntu-latest` + GCC / Python 3.12 | `./scripts/build.sh --release` |
 | Test (Linux CPU) | `ubuntu-latest` + GCC / Python 3.12 | `./scripts/test.sh` |
+| Test (Linux ASan/UBSan) | `ubuntu-latest` + GCC | `g++ -fsanitize=address,undefined` on `CollkalTests` |
 | Test (macOS) | `macos-15` + Clang / Python 3.12 | `./scripts/test.sh` |
+| Web (TypeScript + Vite) | `ubuntu-latest` + Node.js 22 | `npm ci`, `npm run lint`, `npm run build` |
 | Example (macOS / Linux) | same runners | `./scripts/example.sh` |
 | **macOS (build + test)** | aggregator | Green if all macOS jobs succeeded |
 | **Linux (build + test)** | aggregator | Green if all Linux jobs succeeded |
-| **CI** | aggregator | Green if both OS aggregators succeeded |
+| **CI** | aggregator | Green if all aggregators and web check succeeded |
 
 Merge when required checks are green. Existing branch protection still uses **macOS (build + test)** and **Linux (build + test)**; those names are posted by the aggregators. You can later require only **CI**.
 
@@ -194,6 +199,7 @@ On disk after the first run (before `seal()`):
 
 ```
 {root}/
+  .collkal.lock
   DB_META.json
   CATALOG.json
   collections/
@@ -205,23 +211,34 @@ On disk after the first run (before `seal()`):
 
 ## Full-Stack Web Workbench (Node.js + React)
 
-Start the live REST API server and interactive React workbench on port `3000`:
+Start the live REST API proxy and interactive React workbench on `127.0.0.1:3000`:
 
 ```bash
 npm install
 npm run dev
 ```
 
-The workbench includes 100% local **hybrid vector + BM25 search (RRF)**, an **interactive HNSW graph & layer visualizer**, **bulk JSON/CSV/Markdown import with document chunking**, **collection snapshot export & restore**, **dark mode**, and a **mobile-responsive navigation drawer**.
+Security defaults:
+- Binds to `127.0.0.1` by default (override via `COLLKAL_HOST` in `.env.example`).
+- The Express proxy generates a per-process internal token (`COLLKAL_WORKBENCH_TOKEN`) when spawning the Python workbench backend.
+- Optional bearer token auth for external API callers via `COLLKAL_API_TOKEN`.
+- Mutating requests enforce same-origin `Origin` vs `Host` (`403`) and `Content-Type: application/json` (`415`).
+- `/api/state` omits raw on-disk file contents and reports safe metadata summaries.
+
+The workbench includes 100% local **hybrid vector + BM25 search (RRF)**, an **interactive HNSW graph & layer visualizer**, a **Lab tab** (Pareto recall/latency tuner, compression codec comparator, anomaly inspector, query planner explain/cache view, and collection version history/rollback), **bulk JSON/CSV/Markdown import with document chunking**, **collection snapshot export & restore**, **dark mode**, and a **mobile-responsive navigation drawer**.
 
 ## Notes
 
 | Topic | Behavior |
 | --- | --- |
-| Index types | Both `flat` and `hnsw` are supported in C++20, Python 3, and Node.js (persisted in `COLL_META.json`). |
+| Index types | C++20 `collkal::Database` and Python `WorkbenchDatabase` support `flat` and `hnsw` (in-memory HNSW rebuilt on open). Core Python `CollkalDatabase` performs exact (`flat`) search. |
 | Distance | Always **smaller = closer** (inner product is negated for ranking). |
-| Filters | Metadata filters (`eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `contains`, `in` with `AND`/`OR`) are supported in C++20, Python 3, and Node.js. |
-| Compaction | `compact()` merges sealed segments and drops tombstones in C++20, Python 3, and Node.js. |
+| Filters | Metadata filters (`eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `contains`, `in` with `AND`/`OR`) are supported in C++20, Python 3, and legacy `src/engine/`. |
+| Compaction | `compact()` merges sealed segments and drops tombstones in C++20 and Python 3. |
+| Format compatibility | C++ (`cpp-tsv-v1`) and Python (`python-json-v1`) segment/WAL formats differ; opening a directory from the other engine fails closed with `incompatibleFormat`. |
+| Locking | Exclusive advisory `flock` (`.collkal.lock`) prevents two concurrent writers on the same directory; `close()` fsyncs and releases the lock. |
+| Auto-seal | Collections automatically seal the mutable segment when reaching `mutable_segment_max_points` (default `10000`). |
+| Ancillary modules | Additional experimental Python modules (quantization, anomaly detection, query planner, versioning, etc.) live alongside the core engine and are exposed through the workbench **Lab** tab. |
 | Path | `CollkalDatabase(root)` (Python) and `collkal::Database::open(root)` (C++) use that directory as the DB root for catalog meta. |
 | Import | Use `from collkal import CollkalDatabase, CollkalClient` in Python and `#include <collkal/collkal.hpp>` in C++20. |
 

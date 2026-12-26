@@ -6,6 +6,7 @@
   --font-display: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
   --font-sans: "DM Sans", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --font-turret: "Turret Road", ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
 @layer base {
@@ -26,106 +27,128 @@
   }
 }
 
-/* Consistent dark-mode surfaces across workbench cards, tables, and form controls */
-.dark .bg-white {
+/* Consistent dark-mode defaults across workbench cards, tables, and form controls.
+   Guarded with :not([class*="dark:*"]) so explicit dark:* utilities always win. */
+.dark .bg-white:not([class*="dark:bg-"]) {
   background-color: #0f172a;
 }
 
-.dark .bg-slate-50,
-.dark .bg-slate-50\/70 {
+.dark .bg-slate-50:not([class*="dark:bg-"]),
+.dark .bg-slate-50\/70:not([class*="dark:bg-"]) {
   background-color: #020617;
 }
 
-.dark .bg-slate-100 {
+.dark .bg-slate-100:not([class*="dark:bg-"]) {
   background-color: #1e293b;
 }
 
-.dark .border-slate-200,
-.dark .border-slate-300,
-.dark .border-slate-100,
-.dark .divide-slate-200 > :not(:first-child),
-.dark .divide-slate-100 > :not(:first-child) {
+.dark .border-slate-200:not([class*="dark:border-"]),
+.dark .border-slate-300:not([class*="dark:border-"]),
+.dark .border-slate-100:not([class*="dark:border-"]),
+.dark .divide-slate-200:not([class*="dark:divide-"]) > :not(:first-child),
+.dark .divide-slate-100:not([class*="dark:divide-"]) > :not(:first-child) {
   border-color: #1e293b;
 }
 
-.dark .text-slate-900 {
+.dark .text-slate-900:not([class*="dark:text-"]) {
   color: #f8fafc;
 }
 
-.dark .text-slate-800 {
+.dark .text-slate-800:not([class*="dark:text-"]) {
   color: #e2e8f0;
 }
 
-.dark .text-slate-700 {
+.dark .text-slate-700:not([class*="dark:text-"]) {
   color: #cbd5e1;
 }
 
-.dark .text-slate-600 {
+.dark .text-slate-600:not([class*="dark:text-"]) {
   color: #94a3b8;
 }
 
-.dark .text-slate-500 {
+.dark .text-slate-500:not([class*="dark:text-"]) {
   color: #94a3b8;
 }
 
-.dark .hover\:bg-slate-50:hover,
-.dark .hover\:bg-slate-50\/70:hover,
-.dark .hover\:bg-slate-100:hover {
+.dark .hover\:bg-slate-50:not([class*="dark:hover:bg-"]):hover,
+.dark .hover\:bg-slate-50\/70:not([class*="dark:hover:bg-"]):hover,
+.dark .hover\:bg-slate-100:not([class*="dark:hover:bg-"]):hover {
   background-color: #1e293b;
 }
 
-.dark .bg-blue-50 {
+.dark .bg-blue-50:not([class*="dark:bg-"]) {
   background-color: rgba(37, 99, 235, 0.16);
 }
 
-.dark .text-blue-700,
-.dark .text-blue-800,
-.dark .text-blue-900 {
+.dark .text-blue-700:not([class*="dark:text-"]),
+.dark .text-blue-800:not([class*="dark:text-"]),
+.dark .text-blue-900:not([class*="dark:text-"]) {
   color: #93c5fd;
 }
 
-.dark .border-blue-200 {
+.dark .border-blue-200:not([class*="dark:border-"]) {
   border-color: rgba(59, 130, 246, 0.35);
 }
 
-.dark .bg-emerald-50 {
+.dark .bg-emerald-50:not([class*="dark:bg-"]) {
   background-color: rgba(16, 185, 129, 0.14);
 }
 
-.dark .text-emerald-700,
-.dark .text-emerald-800 {
+.dark .text-emerald-700:not([class*="dark:text-"]),
+.dark .text-emerald-800:not([class*="dark:text-"]) {
   color: #6ee7b7;
 }
 
-.dark .border-emerald-200 {
+.dark .border-emerald-200:not([class*="dark:border-"]) {
   border-color: rgba(16, 185, 129, 0.35);
 }
 
-.dark .bg-amber-50 {
+.dark .bg-amber-50:not([class*="dark:bg-"]) {
   background-color: rgba(245, 158, 11, 0.14);
 }
 
-.dark .text-amber-700,
-.dark .text-amber-800 {
+.dark .text-amber-700:not([class*="dark:text-"]),
+.dark .text-amber-800:not([class*="dark:text-"]) {
   color: #fcd34d;
 }
 
-.dark .border-amber-200 {
+.dark .border-amber-200:not([class*="dark:border-"]) {
   border-color: rgba(245, 158, 11, 0.35);
 }
 
-.dark .bg-red-50 {
+.dark .bg-red-50:not([class*="dark:bg-"]) {
   background-color: rgba(239, 68, 68, 0.14);
 }
 
-.dark .text-red-800 {
+.dark .text-red-800:not([class*="dark:text-"]) {
   color: #fca5a5;
 }
 
-.dark .border-red-200 {
+.dark .border-red-200:not([class*="dark:border-"]) {
   border-color: rgba(239, 68, 68, 0.35);
 }
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }
+
+@keyframes caret-blink {
+  0%, 49% {
+    opacity: 1;
+  }
+  50%, 100% {
+    opacity: 0;
+  }
+}
+
+.animate-caret-blink {
+  animation: caret-blink 0.9s step-end infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-caret-blink {
+    animation: none;
+    opacity: 1;
+  }
+}
+

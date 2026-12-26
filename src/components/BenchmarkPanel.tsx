@@ -7,7 +7,8 @@ import {
   runGpuBatchBenchmark,
   WebGPUCapability,
 } from '../engine/gpu';
-import { BenchmarkResult, DistanceMetric, ServerComputeCapabilities } from '../shared/types';
+import { DistanceMetric, ServerComputeCapabilities } from '../shared/types';
+import { BenchmarkHistoryEntry, LatencyTrendChart } from './LatencyTrendChart';
 
 export function BenchmarkPanel() {
   const [vectorCount, setVectorCount] = useState('2000');
@@ -21,7 +22,8 @@ export function BenchmarkPanel() {
 
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [history, setHistory] = useState<BenchmarkResult[]>([]);
+  const [history, setHistory] = useState<BenchmarkHistoryEntry[]>([]);
+  const [nextRunNumber, setNextRunNumber] = useState(1);
 
   // GPU Acceleration state (real browser WebGPU + real server capabilities)
   const [webgpu, setWebgpu] = useState<WebGPUCapability | null>(null);
@@ -72,7 +74,18 @@ export function BenchmarkPanel() {
         efConstruction: Number.parseInt(efConstruction, 10) || 100,
         efSearch: Number.parseInt(efSearch, 10) || 48,
       });
-      setHistory((prev) => [res, ...prev].slice(0, 8));
+      const entry: BenchmarkHistoryEntry = {
+        ...res,
+        runNumber: nextRunNumber,
+        timestamp: new Date().toLocaleTimeString([], {
+          hour12: false,
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+        }),
+      };
+      setNextRunNumber((n) => n + 1);
+      setHistory((prev) => [entry, ...prev].slice(0, 20));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -437,21 +450,21 @@ export function BenchmarkPanel() {
               <div className="text-xs text-slate-500">average query latency ratio</div>
             </div>
             <div>
-              <div className="text-xs text-slate-500">HNSW Avg / P95</div>
+              <div className="text-xs text-slate-500">HNSW Avg</div>
               <div className="text-2xl font-semibold font-mono tabular-nums text-slate-900 mt-0.5">
                 {latest.hnswAvgMs} ms
               </div>
-              <div className="text-xs text-slate-500 font-mono tabular-nums">
-                p95={latest.hnswP95Ms} ms · {latest.hnswQps.toLocaleString()} QPS
+              <div className="text-[11px] text-slate-500 font-mono tabular-nums">
+                p50={latest.hnswP50Ms} · p95={latest.hnswP95Ms} · p99={latest.hnswP99Ms} ms
               </div>
             </div>
             <div>
-              <div className="text-xs text-slate-500">Flat Exact Avg / P95</div>
+              <div className="text-xs text-slate-500">Flat Exact Avg</div>
               <div className="text-2xl font-semibold font-mono tabular-nums text-slate-900 mt-0.5">
                 {latest.flatAvgMs} ms
               </div>
-              <div className="text-xs text-slate-500 font-mono tabular-nums">
-                p95={latest.flatP95Ms} ms · {latest.flatQps.toLocaleString()} QPS
+              <div className="text-[11px] text-slate-500 font-mono tabular-nums">
+                p50={latest.flatP50Ms} · p95={latest.flatP95Ms} · p99={latest.flatP99Ms} ms
               </div>
             </div>
           </div>
@@ -508,6 +521,13 @@ export function BenchmarkPanel() {
         </div>
       )}
 
+      {history.length > 0 && (
+        <LatencyTrendChart
+          history={history}
+          onClear={() => setHistory([])}
+        />
+      )}
+
       {history.length > 1 && (
         <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
           <div className="px-5 py-3 border-b border-slate-200 text-sm font-semibold text-slate-900">
@@ -517,29 +537,37 @@ export function BenchmarkPanel() {
             <table className="w-full text-left border-collapse text-xs font-mono">
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50 text-slate-500">
+                  <th className="py-2 px-4">Run</th>
                   <th className="py-2 px-4">Dataset</th>
                   <th className="py-2 px-4">HNSW Params</th>
+                  <th className="py-2 px-4 text-right">HNSW p50 / p95 / p99</th>
                   <th className="py-2 px-4 text-right">Flat Avg</th>
-                  <th className="py-2 px-4 text-right">HNSW Avg</th>
                   <th className="py-2 px-4 text-right">Speedup</th>
                   <th className="py-2 px-4 text-right">Recall@K</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 tabular-nums">
-                {history.map((run, idx) => (
-                  <tr key={idx} className="hover:bg-slate-50">
-                    <td className="py-2 px-4 text-slate-800">
+                {history.map((run) => (
+                  <tr key={run.runNumber} className="hover:bg-slate-50">
+                    <td className="py-2 px-4 text-slate-500 whitespace-nowrap">
+                      #{run.runNumber} <span className="text-[10px]">{run.timestamp}</span>
+                    </td>
+                    <td className="py-2 px-4 text-slate-800 whitespace-nowrap">
                       {run.config.vectorCount} × {run.config.dimension}D ({run.config.metric})
                     </td>
-                    <td className="py-2 px-4 text-slate-600">
+                    <td className="py-2 px-4 text-slate-600 whitespace-nowrap">
                       M={run.config.m}, efC={run.config.efConstruction}, efS={run.config.efSearch}
                     </td>
-                    <td className="py-2 px-4 text-right text-slate-700">{run.flatAvgMs} ms</td>
-                    <td className="py-2 px-4 text-right text-blue-700">{run.hnswAvgMs} ms</td>
-                    <td className="py-2 px-4 text-right font-semibold text-slate-900">
+                    <td className="py-2 px-4 text-right text-blue-700 whitespace-nowrap">
+                      {run.hnswP50Ms} / {run.hnswP95Ms} / {run.hnswP99Ms} ms
+                    </td>
+                    <td className="py-2 px-4 text-right text-slate-700 whitespace-nowrap">
+                      {run.flatAvgMs} ms
+                    </td>
+                    <td className="py-2 px-4 text-right font-semibold text-slate-900 whitespace-nowrap">
                       {run.speedup}×
                     </td>
-                    <td className="py-2 px-4 text-right font-semibold text-emerald-700">
+                    <td className="py-2 px-4 text-right font-semibold text-emerald-700 whitespace-nowrap">
                       {run.recallAtK.toFixed(1)}%
                     </td>
                   </tr>

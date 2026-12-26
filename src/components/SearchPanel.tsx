@@ -393,11 +393,11 @@ export function SearchPanel({ collection, points, version }: SearchPanelProps) {
 
       {/* Results + Scatter Plot */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-        <div className="xl:col-span-7 bg-white border border-slate-200 rounded-lg overflow-hidden">
-          <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-4">
-            <h3 className="text-sm font-semibold text-slate-900">Ranked Neighbors</h3>
+        <div className="xl:col-span-7 min-w-0 bg-white border border-slate-200 rounded-lg overflow-hidden">
+          <div className="px-5 py-3.5 bg-slate-50 dark:bg-slate-800/70 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-4">
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Ranked Neighbors</h3>
             {response && (
-              <span className="text-xs text-slate-500 font-mono tabular-nums">
+              <span className="text-xs font-mono tabular-nums text-slate-600 dark:text-slate-300 px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 whitespace-nowrap">
                 {hits.length} hit{hits.length === 1 ? '' : 's'} · {response.indexUsed} ·{' '}
                 {response.elapsedMs.toFixed(3)} ms
                 {response.filteredCount > 0 ? ` · ${response.filteredCount} filtered out` : ''}
@@ -424,7 +424,7 @@ export function SearchPanel({ collection, points, version }: SearchPanelProps) {
                     <th className="py-2.5 px-4">Source</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-100 text-sm">
+                <tbody className="text-sm">
                   {hits.map((hit, idx) => {
                     const plain = hit.payload ? payloadToPlain(hit.payload) : null;
                     const title = typeof plain?.title === 'string' ? plain.title : null;
@@ -477,15 +477,21 @@ export function SearchPanel({ collection, points, version }: SearchPanelProps) {
           )}
         </div>
 
-        <div className="xl:col-span-5 space-y-3">
-          <div className="flex items-center justify-end gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-md w-fit ml-auto">
+        <div className="xl:col-span-5 min-w-0 space-y-3">
+          <div className="relative grid grid-cols-2 p-1 bg-slate-100 dark:bg-slate-800 rounded-md w-fit ml-auto">
+            <span
+              aria-hidden="true"
+              className={`absolute top-1 bottom-1 left-1 w-[calc(50%-4px)] rounded bg-[#0b40ff] shadow-xs transition-transform duration-250 ease-out pointer-events-none ${
+                vizTab === 'graph' ? 'translate-x-full' : 'translate-x-0'
+              }`}
+            />
             <button
               type="button"
               onClick={() => setVizTab('scatter')}
-              className={`px-2.5 py-1 text-xs font-medium rounded transition-colors ${
+              className={`relative z-10 px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap ${
                 vizTab === 'scatter'
-                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
-                  : 'text-slate-600 dark:text-slate-400'
+                  ? 'text-white'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
               }`}
             >
               2D PCA Plot
@@ -493,10 +499,10 @@ export function SearchPanel({ collection, points, version }: SearchPanelProps) {
             <button
               type="button"
               onClick={() => setVizTab('graph')}
-              className={`px-2.5 py-1 text-xs font-medium rounded transition-colors ${
+              className={`relative z-10 px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap ${
                 vizTab === 'graph'
-                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
-                  : 'text-slate-600 dark:text-slate-400'
+                  ? 'text-white'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
               }`}
             >
               HNSW Graph

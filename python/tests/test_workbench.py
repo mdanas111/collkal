@@ -65,10 +65,14 @@ class CollkalWorkbenchAndPipelineTests(unittest.TestCase):
 
             # Torn WAL recovery
             kb.inject_torn_wal()
+            db.close()
             reopened = WorkbenchDatabase(root)
-            kb2 = reopened.collection("knowledge-base")
-            self.assertTrue(kb2.recovery["truncatedTornTail"])
-            self.assertEqual(kb2.count(), 11)
+            try:
+                kb2 = reopened.collection("knowledge-base")
+                self.assertTrue(kb2.recovery["truncatedTornTail"])
+                self.assertEqual(kb2.count(), 11)
+            finally:
+                reopened.close()
 
             bench = _run_workbench_benchmark({"vectorCount": 64, "dimension": 16, "queries": 8, "k": 5})
             self.assertGreaterEqual(bench["recallAtK"], 0.8)

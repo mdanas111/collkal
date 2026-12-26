@@ -112,6 +112,35 @@ class HNSWIndex:
         out.sort(key=lambda item: (item[0], item[1]))
         return out
 
+    def _select_neighbors_heuristic(
+        self,
+        base_vec: list[float],
+        candidates: list[tuple[float, int]],
+        max_deg: int,
+    ) -> list[int]:
+        """HNSW Algorithm 4 (SELECT-NEIGHBORS-HEURISTIC) with keepPrunedConnections=True."""
+        selected: list[int] = []
+        discarded: list[int] = []
+        for dist_q, cand in candidates:
+            if len(selected) >= max_deg:
+                break
+            cand_vec = self._nodes[cand].vector
+            diverse = True
+            for chosen in selected:
+                if self._dist(cand_vec, self._nodes[chosen].vector) < dist_q:
+                    diverse = False
+                    break
+            if diverse:
+                selected.append(cand)
+            else:
+                discarded.append(cand)
+        if len(selected) < max_deg:
+            for cand in discarded:
+                selected.append(cand)
+                if len(selected) >= max_deg:
+                    break
+        return selected
+
     def upsert(self, point_id: str, vector: list[float]) -> None:
         if len(vector) != self.dimension:
             raise ValueError(f"Expected vector of length {self.dimension}, got {len(vector)}")
@@ -144,7 +173,8 @@ class HNSWIndex:
         for lc in range(min(level, self._max_level), -1, -1):
             cands = self._search_layer(vector, curr, self.ef_construction, lc)
             max_deg = self.m_max0 if lc == 0 else self.m
-            selected = [c_slot for _, c_slot in cands if c_slot != slot][:max_deg]
+            filtered = [(d, c_slot) for d, c_slot in cands if c_slot != slot]
+            selected = self._select_neighbors_heuristic(vector, filtered, max_deg)
             node.neighbors[lc] = list(selected)
             for nb in selected:
                 links = self._nodes[nb].neighbors[lc]
@@ -152,8 +182,11 @@ class HNSWIndex:
                     links.append(slot)
                 if len(links) > max_deg:
                     nb_vec = self._nodes[nb].vector
-                    links.sort(key=lambda s: (self._dist(nb_vec, self._nodes[s].vector), s))
-                    del links[max_deg:]
+                    nb_cands = sorted(
+                        ((self._dist(nb_vec, self._nodes[s].vector), s) for s in links),
+                        key=lambda item: (item[0], item[1]),
+                    )
+                    self._nodes[nb].neighbors[lc] = self._select_neighbors_heuristic(nb_vec, nb_cands, max_deg)
             if cands:
                 curr = cands[0][1]
 

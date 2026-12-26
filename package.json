@@ -9,7 +9,7 @@
     "nearest-neighbor-search",
     "similarity-search",
     "hnsw",
-    "embeddings", 
+    "embeddings",
     "cpp20",
     "python",
     "nodejs",
@@ -38,6 +38,7 @@
     "lucide-react": "^0.511.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
+    "recharts": "^3.11.3",
     "tsx": "^4.23.16"
   },
   "devDependencies": {
