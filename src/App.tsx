@@ -147,7 +147,7 @@ export default function App() {
       setSelectedName(nextName);
       await loadPointsFor(nextName);
       setVersion((v) => v + 1);
-      setNotice({ kind: 'info', text: `Dropped collection "${name}" from Node.js disk.` });
+      setNotice({ kind: 'info', text: `Dropped collection "${name}" from disk.` });
     } catch (err) {
       setNotice({ kind: 'error', text: err instanceof Error ? err.message : String(err) });
     } finally {
@@ -187,7 +187,7 @@ export default function App() {
       setVersion((v) => v + 1);
       setNotice({
         kind: 'info',
-        text: `Closed and reopened Node.js database: verified CRC-32 trailers and restored ${res.state.collections.length} collection(s).`,
+        text: `Closed and reopened Python database: verified CRC-32 trailers and restored ${res.state.collections.length} collection(s).`,
       });
     } catch (err) {
       setNotice({ kind: 'error', text: err instanceof Error ? err.message : String(err) });
@@ -263,7 +263,7 @@ export default function App() {
       const res = await collkalApi.setDurability(level);
       setDbState(res.state);
       setVersion((v) => v + 1);
-      setNotice({ kind: 'info', text: `Updated Node.js WAL durability policy to "${level}".` });
+      setNotice({ kind: 'info', text: `Updated Python WAL durability policy to "${level}".` });
     } catch (err) {
       setNotice({ kind: 'error', text: err instanceof Error ? err.message : String(err) });
     } finally {
@@ -453,10 +453,10 @@ export default function App() {
           )}
         </div>
 
-        {/* Node.js Runtime Info */}
+        {/* Python Backend Runtime Info */}
         {dbState && (
           <div className="p-4 border-t border-slate-200 text-xs text-slate-500 space-y-1 font-mono tabular-nums">
-            <div className="text-slate-700 font-medium">Node {dbState.runtime.nodeVersion}</div>
+            <div className="text-slate-700 font-medium">{dbState.runtime.nodeVersion}</div>
             <div>
               {dbState.runtime.platform}/{dbState.runtime.arch} · {dbState.runtime.rssMB} MB RSS
             </div>
@@ -477,7 +477,7 @@ export default function App() {
             >
               <Menu className="w-5 h-5" />
             </button>
-            <span className="font-medium text-slate-900 whitespace-nowrap hidden sm:inline">Node.js Engine</span>
+            <span className="font-medium text-slate-900 whitespace-nowrap hidden sm:inline">Python Engine</span>
             <span aria-hidden="true" className="hidden sm:inline">/</span>
             <span className="font-mono text-slate-700 truncate">
               {activeCollection ? activeCollection.name : 'No collection'}
@@ -549,7 +549,7 @@ export default function App() {
             <ApiExplorerPanel activeCollection={activeCollection} />
           ) : loading ? (
             <div className="bg-white border border-slate-200 rounded-lg p-12 text-center text-sm text-slate-500">
-              Connecting to Collkal Node.js server...
+              Connecting to Collkal Python backend...
             </div>
           ) : !activeCollection || !dbState ? (
             <div className="bg-white border border-slate-200 rounded-lg p-12 text-center space-y-4">
@@ -557,7 +557,7 @@ export default function App() {
               <div>
                 <h2 className="text-base font-semibold text-slate-900">No Collection Selected</h2>
                 <p className="text-sm text-slate-500 mt-1 max-w-md mx-auto">
-                  Create a Flat or HNSW vector collection on the Node.js engine to start indexing points.
+                  Create a Flat or HNSW vector collection on the Python engine to start indexing points.
                 </p>
               </div>
               <button

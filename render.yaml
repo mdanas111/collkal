@@ -1,0 +1,20 @@
+services:
+  - type: web
+    name: collkal
+    runtime: docker
+    plan: starter
+    healthCheckPath: /api/health
+    disk:
+      name: collkal-data
+      mountPath: /data
+      sizeGB: 1
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: COLLKAL_HOST
+        value: 0.0.0.0
+      - key: COLLKAL_DATA_DIR
+        value: /data
+      # Optional: set manually to protect API routes with a bearer token (the browser SPA does not send one by default)
+      - key: COLLKAL_API_TOKEN
+        sync: false

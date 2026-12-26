@@ -40,6 +40,15 @@ export function BenchmarkPanel() {
       .getComputeCapabilities()
       .then(setServerCaps)
       .catch(() => setServerCaps(null));
+    void collkalApi
+      .getBenchmarkHistory()
+      .then((res) => {
+        setHistory(res.history);
+        setNextRunNumber(res.nextRunNumber);
+      })
+      .catch(() => {
+        // Keep empty local state if history endpoint is temporarily unreachable
+      });
   }, []);
 
   const handleRunGpuBenchmark = async (e: FormEvent) => {
@@ -76,21 +85,52 @@ export function BenchmarkPanel() {
       });
       const entry: BenchmarkHistoryEntry = {
         ...res,
-        runNumber: nextRunNumber,
-        timestamp: new Date().toLocaleTimeString([], {
-          hour12: false,
-          hour: '2-digit',
-          minute: '2-digit',
-          second: '2-digit',
-        }),
+        runNumber: res.runNumber ?? nextRunNumber,
+        timestamp:
+          res.timestamp ??
+          new Date().toLocaleTimeString([], {
+            hour12: false,
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit',
+          }),
       };
-      setNextRunNumber((n) => n + 1);
-      setHistory((prev) => [entry, ...prev].slice(0, 20));
+      setNextRunNumber((n) => Math.max(n + 1, entry.runNumber + 1));
+      setHistory((prev) => [entry, ...prev].slice(0, 30));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setRunning(false);
     }
+  };
+
+  const handleClearHistory = async () => {
+    setError(null);
+    try {
+      await collkalApi.clearBenchmarkHistory();
+      setHistory([]);
+      setNextRunNumber(1);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleExportHistory = () => {
+    const payload = {
+      format: 'collkal-benchmark-history-v1',
+      exportedAt: new Date().toISOString(),
+      runCount: history.length,
+      runs: history,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'collkal-benchmark-history.json';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
   };
 
   return (
@@ -279,7 +319,7 @@ export function BenchmarkPanel() {
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
             <h2 className="text-sm font-semibold text-slate-900">
-              Node.js CPU Benchmark: Exact Flat vs. HNSW
+              Python CPU Benchmark: Exact Flat vs. HNSW
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
               Measures real server-side Float32 scan latency, HNSW graph traversal throughput, and exact Recall@K against brute-force ground truth.
@@ -291,7 +331,7 @@ export function BenchmarkPanel() {
             className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-blue-600 rounded-md hover:bg-blue-700 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
           >
             <Gauge className="w-4 h-4" />
-            {running ? 'Running on Node.js...' : 'Run Benchmark'}
+            {running ? 'Running on Python...' : 'Run Benchmark'}
           </button>
         </div>
 
@@ -426,7 +466,7 @@ export function BenchmarkPanel() {
               <h3 className="text-sm font-semibold text-slate-900">Latest Benchmark Results</h3>
               <p className="text-xs text-slate-500 font-mono tabular-nums mt-0.5">
                 {latest.config.vectorCount.toLocaleString()} vectors × {latest.config.dimension}D ·{' '}
-                {latest.config.metric} · Node {latest.nodeVersion}
+                {latest.config.metric} · {latest.nodeVersion}
               </p>
             </div>
             <div className="text-xs font-mono text-slate-600 tabular-nums">
@@ -517,14 +557,15 @@ export function BenchmarkPanel() {
       ) : (
         <div className="bg-white border border-slate-200 rounded-lg p-10 text-center text-sm text-slate-500">
           Configure dataset parameters above and click &ldquo;Run Benchmark&rdquo; to compare exact
-          Flat scanning against HNSW approximate graph search on the Node.js server.
+          Flat scanning against HNSW approximate graph search on the Python server.
         </div>
       )}
 
       {history.length > 0 && (
         <LatencyTrendChart
           history={history}
-          onClear={() => setHistory([])}
+          onClear={() => void handleClearHistory()}
+          onExportJson={handleExportHistory}
         />
       )}
 

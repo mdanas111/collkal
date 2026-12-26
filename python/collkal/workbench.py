@@ -35,6 +35,7 @@ except ImportError:  # pragma: no cover - Windows fallback
 
 from .bm25 import rank_bm25, reciprocal_rank_fusion
 from .clustering import project_pca_2d
+from .diagnostics import inspect_collection
 from .engine import (
     CPP_WAL_LINE_RE,
     DEFAULT_MUTABLE_MAX_POINTS,
@@ -60,6 +61,9 @@ from .engine import (
 from .gpu import detect_gpu_backend
 from .hnsw import HNSWIndex
 from .lab import LabService
+from .schema import _infer_type_name, infer_schema
+
+MAX_BENCHMARK_HISTORY = 30
 
 SUPPORTED_METRICS = {"l2", "l2Squared", "innerProduct", "cosine"}
 SUPPORTED_INDICES = {"flat", "hnsw"}
@@ -819,6 +823,92 @@ class WorkbenchCollection:
             "points": points,
         }
 
+    def infer_payload_schema(self, required_ratio: float = 0.99) -> dict[str, Any]:
+        samples: list[dict[str, Any]] = []
+        for pid in sorted(self.id_index.keys()):
+            found = self._lookup_live(pid)
+            if found:
+                samples.append(_to_plain_payload(found[1]))
+
+        inferred = infer_schema(self.name, samples, required_ratio=required_ratio)
+        total = len(samples)
+        all_keys: set[str] = set()
+        present_counts: dict[str, int] = {}
+        null_keys: set[str] = set()
+        observed_types: dict[str, set[str]] = {}
+        sample_values: dict[str, list[str]] = {}
+
+        for doc in samples:
+            for key, value in doc.items():
+                all_keys.add(key)
+                if value is None:
+                    null_keys.add(key)
+                    continue
+                present_counts[key] = present_counts.get(key, 0) + 1
+                observed_types.setdefault(key, set()).add(_infer_type_name(value))
+                preview_list = sample_values.setdefault(key, [])
+                if len(preview_list) < 3:
+                    preview = json.dumps(value) if not isinstance(value, str) else value
+                    if len(preview) > 64:
+                        preview = preview[:61] + "..."
+                    if preview not in preview_list:
+                        preview_list.append(preview)
+
+        fields: list[dict[str, Any]] = []
+        for key in sorted(all_keys):
+            spec = inferred.fields.get(key)
+            cnt = present_counts.get(key, 0)
+            fields.append(
+                {
+                    "name": key,
+                    "type": spec.field_type if spec else "null",
+                    "required": bool(spec.required) if spec else False,
+                    "presentCount": cnt,
+                    "coveragePct": round((cnt / total) * 100.0, 1) if total > 0 else 0.0,
+                    "observedTypes": sorted(observed_types.get(key, set())),
+                    "hasNulls": key in null_keys,
+                    "sampleValues": sample_values.get(key, []),
+                }
+            )
+
+        return {
+            "collection": self.name,
+            "totalPoints": total,
+            "requiredRatio": required_ratio,
+            "fieldCount": len(fields),
+            "fields": fields,
+        }
+
+    def run_wal_doctor(self) -> dict[str, Any]:
+        report = inspect_collection(self.dir)
+        has_error = any(i.severity == "error" for i in report.issues)
+        has_warning = any(i.severity == "warning" for i in report.issues)
+        return {
+            "collection": self.name,
+            "healthy": not has_error,
+            "status": "error" if has_error else ("warning" if has_warning else "healthy"),
+            "manifestGeneration": report.manifest_generation,
+            "walRecords": report.wal_records,
+            "walCorruptLines": report.wal_corrupt_lines,
+            "totalBytes": report.total_bytes,
+            "segments": [
+                {
+                    "segmentId": s.segment_id,
+                    "rowCount": s.row_count,
+                    "vectorBytes": s.vector_bytes,
+                    "crcValid": s.crc_valid,
+                    "tombstones": s.tombstones,
+                    "referencedInManifest": s.referenced_in_manifest,
+                }
+                for s in report.segments
+            ],
+            "issues": [
+                {"severity": i.severity, "scope": i.scope, "message": i.message}
+                for i in report.issues
+            ],
+            "checkedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+
     def get_snapshot(self) -> dict[str, Any]:
         sealed_snaps = []
         tombs = set(self.epoch_tombstones)
@@ -1099,8 +1189,9 @@ def seed_initial_collections(db: WorkbenchDatabase) -> None:
             "name": "demo-3d",
             "dimension": 3,
             "metric": "cosine",
-            "index": "flat",
+            "index": "hnsw",
             "normalizeVectors": True,
+            "hnsw": {"m": 4, "efConstruction": 64, "efSearch": 32},
         }
     )
     demo.upsert(
@@ -1195,6 +1286,49 @@ def _run_workbench_benchmark(cfg: dict[str, Any]) -> dict[str, Any]:
         "memoryEstimateKB": round((count * dim * 4 * 1.25) / 1024.0, 1),
         "nodeVersion": f"Python {platform.python_version()}",
     }
+
+
+def _benchmark_history_path(root: Path) -> Path:
+    return root / "BENCHMARK_HISTORY.json"
+
+
+def _load_benchmark_history(root: Path) -> dict[str, Any]:
+    hpath = _benchmark_history_path(root)
+    if not hpath.exists():
+        return {"nextRunNumber": 1, "history": []}
+    try:
+        raw = json.loads(hpath.read_text(encoding="utf-8"))
+        history = raw.get("history", []) if isinstance(raw, dict) else []
+        if not isinstance(history, list):
+            history = []
+        next_num = int(raw.get("nextRunNumber", len(history) + 1)) if isinstance(raw, dict) else len(history) + 1
+        return {"nextRunNumber": max(1, next_num), "history": history[:MAX_BENCHMARK_HISTORY]}
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return {"nextRunNumber": 1, "history": []}
+
+
+def _append_benchmark_history(root: Path, result: dict[str, Any]) -> dict[str, Any]:
+    store = _load_benchmark_history(root)
+    run_number = int(store["nextRunNumber"])
+    entry = {
+        **result,
+        "runNumber": run_number,
+        "timestamp": time.strftime("%H:%M:%S"),
+        "recordedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    updated = [entry, *store["history"]][:MAX_BENCHMARK_HISTORY]
+    _write_json_atomic(
+        _benchmark_history_path(root),
+        {"nextRunNumber": run_number + 1, "history": updated},
+    )
+    return entry
+
+
+def _clear_benchmark_history(root: Path) -> None:
+    _write_json_atomic(
+        _benchmark_history_path(root),
+        {"nextRunNumber": 1, "history": []},
+    )
 
 
 def serve_workbench(root_path: str | Path, *, host: str = "127.0.0.1", port: int = 0) -> None:
@@ -1330,6 +1464,19 @@ def serve_workbench(root_path: str | Path, *, host: str = "127.0.0.1", port: int
                             {"Content-Disposition": f'attachment; filename="{safe}-snapshot.json"'},
                         )
                         return
+                    if path == "/api/benchmark/history":
+                        self._send(200, _load_benchmark_history(root))
+                        return
+                    m = re.match(r"^/api/collections/([^/]+)/schema$", path)
+                    if m:
+                        c = db.collection(m.group(1))
+                        self._send(200, c.infer_payload_schema())
+                        return
+                    m = re.match(r"^/api/collections/([^/]+)/wal-doctor$", path)
+                    if m:
+                        c = db.collection(m.group(1))
+                        self._send(200, c.run_wal_doctor())
+                        return
                     m = re.match(r"^/api/collections/([^/]+)/lab/versions$", path)
                     if m:
                         c = db.collection(m.group(1))
@@ -1353,6 +1500,10 @@ def serve_workbench(root_path: str | Path, *, host: str = "127.0.0.1", port: int
             try:
                 with state_lock:
                     db = db_holder["db"]
+                    if path == "/api/benchmark/history":
+                        _clear_benchmark_history(root)
+                        self._send(200, {"cleared": True, "history": []})
+                        return
                     m = re.match(r"^/api/collections/([^/]+)$", path)
                     if m:
                         name = m.group(1)
@@ -1370,7 +1521,10 @@ def serve_workbench(root_path: str | Path, *, host: str = "127.0.0.1", port: int
             try:
                 body = self._read_json()
                 if path == "/api/benchmark":
-                    self._send(200, _run_workbench_benchmark(body))
+                    bench = _run_workbench_benchmark(body)
+                    with state_lock:
+                        entry = _append_benchmark_history(root, bench)
+                    self._send(200, entry)
                     return
                 if path == "/api/quickstart":
                     with tempfile.TemporaryDirectory() as tmp:

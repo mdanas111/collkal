@@ -29,6 +29,13 @@ class CollkalWorkbenchAndPipelineTests(unittest.TestCase):
             self.assertEqual(len(graph["nodes"]), 12)
             self.assertGreater(len(graph["edges"]), 0)
 
+            demo = db.collection("demo-3d")
+            demo_graph = demo.get_hnsw_graph_snapshot(max_nodes=50)
+            self.assertEqual(demo_graph["indexType"], "hnsw")
+            self.assertEqual(len(demo_graph["nodes"]), 4)
+            self.assertGreater(len(demo_graph["edges"]), 0)
+            self.assertGreaterEqual(demo_graph["maxLevel"], 1)
+
             res_hybrid = kb.search(
                 vector=None,
                 text="wal crash recovery",

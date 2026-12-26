@@ -386,7 +386,7 @@ export function PointsPanel({ collection, points, onUpdated }: PointsPanelProps)
           <div>
             <h2 className="text-sm font-semibold text-slate-900">Upsert Point</h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Appends a CRC-32 framed record to Node.js <span className="font-mono">wal/wal.log</span> and updates live memory.
+              Appends a CRC-32 framed record to Python <span className="font-mono">wal/wal.log</span> and updates live memory.
             </p>
           </div>
           <div className="flex items-center gap-2">

@@ -11,7 +11,7 @@ type SdkLanguage = 'python' | 'cpp' | 'typescript' | 'go' | 'rust' | 'java' | 'c
 
 export function ApiExplorerPanel({ activeCollection }: ApiExplorerPanelProps) {
   const [lines, setLines] = useState<string[]>([
-    'Choose "Run C++20 QuickStart", "Run Python 3 QuickStart", or "Run Node.js QuickStart" to execute end-to-end binary VECTORS.bin sealing, CRC-32 verification, compaction, and WAL replay on disk.',
+    'Choose "Run C++20 QuickStart", "Run Python 3 QuickStart", or "Run Workbench QuickStart" to execute end-to-end binary VECTORS.bin sealing, CRC-32 verification, compaction, and WAL replay on disk.',
   ]);
   const [runningTarget, setRunningTarget] = useState<'python' | 'cpp' | 'node' | null>(null);
   const [activeLang, setActiveLang] = useState<SdkLanguage>('python');
@@ -322,7 +322,7 @@ System.out.println(res.body());`,
       const res = await collkalApi.runQuickStart();
       setLines(res.lines);
     } catch (err) {
-      setLines([`Node.js QuickStart Error: ${err instanceof Error ? err.message : String(err)}`]);
+      setLines([`Workbench QuickStart Error: ${err instanceof Error ? err.message : String(err)}`]);
     } finally {
       setRunningTarget(null);
     }
@@ -333,15 +333,15 @@ System.out.println(res.body());`,
 
   return (
     <div className="space-y-6">
-      {/* Multi-Runtime QuickStart Runner (Python 3 + C++20 + Node.js) */}
+      {/* Multi-Runtime QuickStart Runner (Python 3 + C++20) */}
       <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
             <h2 className="text-sm font-semibold text-slate-900">
-              Live Runtime QuickStart (Python 3, C++20 &amp; Node.js)
+              Live Runtime QuickStart (Python 3 &amp; C++20)
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Execute Collkal end-to-end on real disk files using the native C++20 engine (<span className="font-mono">cpp/include/collkal</span>), Python 3 engine (<span className="font-mono">python/collkal</span>), or Node.js runtime.
+              Execute Collkal end-to-end on real disk files using the native C++20 engine (<span className="font-mono">cpp/include/collkal</span>) or Python 3 engine (<span className="font-mono">python/collkal</span>).
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -362,7 +362,7 @@ System.out.println(res.body());`,
               className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-900 bg-slate-100 border border-slate-300 rounded-md hover:bg-slate-200 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
             >
               <Play className="w-3.5 h-3.5" />
-              {runningTarget === 'node' ? 'Running Node.js...' : 'Run Node.js QuickStart'}
+              {runningTarget === 'node' ? 'Running Workbench...' : 'Run Workbench QuickStart'}
             </button>
             <button
               type="button"

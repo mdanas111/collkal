@@ -159,7 +159,7 @@ export function SearchPanel({ collection, points, version }: SearchPanelProps) {
                 : 'Exact Flat Nearest-Neighbor Search'}
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Query by natural language (auto-embedded in Node.js) or raw Float32 coordinates with optional payload filters.
+              Query by natural language (auto-embedded in Python) or raw Float32 coordinates with optional payload filters.
             </p>
           </div>
 
@@ -214,7 +214,7 @@ export function SearchPanel({ collection, points, version }: SearchPanelProps) {
             {queryMode === 'text' ? (
               <>
                 <label htmlFor="query-text" className="block text-xs font-medium text-slate-700 mb-1.5">
-                  Natural-Language Query (embedded to {collection.config.dimension}D on Node.js)
+                  Natural-Language Query (embedded to {collection.config.dimension}D in Python)
                 </label>
                 <input
                   id="query-text"

@@ -1,0 +1,13 @@
+node_modules
+dist
+.collkal-data
+cpp/build
+**/__pycache__
+*.pyc
+.env
+.env.*
+!.env.example
+.git
+.aistudio
+public/assets/aistudio
+*.log

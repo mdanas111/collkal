@@ -1,5 +1,17 @@
-import { ChangeEvent, useState } from 'react';
-import { AlertTriangle, Download, FileText, HardDrive, Layers, Minimize2, RotateCcw, Upload } from 'lucide-react';
+import { ChangeEvent, useEffect, useState } from 'react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Download,
+  FileText,
+  HardDrive,
+  Layers,
+  Minimize2,
+  RotateCcw,
+  Stethoscope,
+  Upload,
+} from 'lucide-react';
+import { collkalApi } from '../api';
 import { formatHexCrc32 } from '../engine/crc32';
 import {
   CollectionSnapshot,
@@ -7,6 +19,7 @@ import {
   DatabaseConfig,
   DiskFileEntry,
   DurabilityLevel,
+  WalDoctorReport,
 } from '../shared/types';
 
 interface StoragePanelProps {
@@ -48,6 +61,27 @@ export function StoragePanel({
   const [selectedFilePath, setSelectedFilePath] = useState<string>(
     diskFiles[0]?.path ?? 'DB_META.json'
   );
+  const [doctorReport, setDoctorReport] = useState<WalDoctorReport | null>(null);
+  const [doctorBusy, setDoctorBusy] = useState(false);
+  const [doctorError, setDoctorError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setDoctorReport(null);
+    setDoctorError(null);
+  }, [snapshot.name]);
+
+  const handleRunDoctor = async () => {
+    setDoctorBusy(true);
+    setDoctorError(null);
+    try {
+      const rep = await collkalApi.getWalDoctor(snapshot.name);
+      setDoctorReport(rep);
+    } catch (err) {
+      setDoctorError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDoctorBusy(false);
+    }
+  };
 
   const selectedFile =
     diskFiles.find((f) => f.path === selectedFilePath) ?? diskFiles[0] ?? null;
@@ -60,7 +94,7 @@ export function StoragePanel({
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div>
             <h2 className="text-sm font-semibold text-slate-900">
-              Node.js Disk Segments, Compaction &amp; WAL Durability
+              Disk Segments, Compaction &amp; WAL Durability
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
               Real filesystem root: <span className="font-mono text-slate-700">{storagePath}</span>
@@ -192,10 +226,10 @@ export function StoragePanel({
         {/* Durability selector */}
         <div className="flex flex-wrap items-center justify-between gap-4 pt-4 border-t border-slate-100">
           <div>
-            <div className="text-xs font-medium text-slate-900">Node.js fsync Durability Policy</div>
+            <div className="text-xs font-medium text-slate-900">WAL fsync Durability Policy</div>
             <div className="text-xs text-slate-500 mt-0.5">
               {dbConfig.durability === 'strict' &&
-                'strict: calls fs.fsyncSync on every upsert/delete batch before responding.'}
+                'strict: calls os.fsync on every upsert/delete batch before responding.'}
               {dbConfig.durability === 'balanced' &&
                 'balanced: group-fsyncs at 64 records, checkpoint, or clean database close.'}
               {dbConfig.durability === 'relaxed' &&
@@ -342,12 +376,132 @@ export function StoragePanel({
         </div>
       </div>
 
-      {/* Real Node.js Disk File Explorer */}
+      {/* WAL & Segment Doctor */}
+      <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-2">
+            <Stethoscope className="w-4 h-4 text-slate-600" />
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900">WAL &amp; Segment Doctor</h3>
+              <p className="text-xs text-slate-500">
+                Audits <span className="font-mono">wal.log</span> CRC-32 frames, manifest links, segment binaries, and leftover temp files.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={doctorBusy || busy}
+            onClick={() => void handleRunDoctor()}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-blue-600 rounded-md hover:bg-blue-700 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+          >
+            <Stethoscope className="w-3.5 h-3.5" />
+            {doctorBusy ? 'Auditing...' : 'Run Doctor'}
+          </button>
+        </div>
+
+        {doctorError && (
+          <div className="px-3 py-2 text-xs text-red-800 bg-red-50 border border-red-200 rounded-md">
+            {doctorError}
+          </div>
+        )}
+
+        {doctorReport && (
+          <div className="space-y-4 pt-3 border-t border-slate-100">
+            <div className="flex flex-wrap items-center gap-4 text-xs font-mono">
+              <span
+                className={`inline-flex items-center gap-1.5 font-semibold ${
+                  doctorReport.status === 'healthy'
+                    ? 'text-emerald-700'
+                    : doctorReport.status === 'warning'
+                      ? 'text-amber-700'
+                      : 'text-red-700'
+                }`}
+              >
+                {doctorReport.status === 'healthy' ? (
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                ) : (
+                  <AlertTriangle className="w-3.5 h-3.5" />
+                )}
+                {doctorReport.status.toUpperCase()}
+              </span>
+              <span className="text-slate-600">
+                manifest_gen={doctorReport.manifestGeneration}
+              </span>
+              <span className="text-slate-600">
+                wal_ok={doctorReport.walRecords}
+              </span>
+              <span className={doctorReport.walCorruptLines > 0 ? 'text-amber-700 font-semibold' : 'text-slate-600'}>
+                wal_bad={doctorReport.walCorruptLines}
+              </span>
+              <span className="text-slate-600">
+                size={doctorReport.totalBytes} B
+              </span>
+              <span className="text-slate-400 ml-auto">{doctorReport.checkedAt}</span>
+            </div>
+
+            {doctorReport.segments.length > 0 && (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs font-mono">
+                  <thead className="text-slate-500 border-b border-slate-200">
+                    <tr>
+                      <th className="py-1.5 pr-3">Segment</th>
+                      <th className="py-1.5 pr-3 text-right">Rows</th>
+                      <th className="py-1.5 pr-3 text-right">Tombstones</th>
+                      <th className="py-1.5 pr-3 text-right">VECTORS.bin</th>
+                      <th className="py-1.5">CRC-32</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 tabular-nums">
+                    {doctorReport.segments.map((seg) => (
+                      <tr key={seg.segmentId}>
+                        <td className="py-1.5 pr-3 font-semibold text-slate-900">
+                          seg-{String(seg.segmentId).padStart(6, '0')}
+                        </td>
+                        <td className="py-1.5 pr-3 text-right text-slate-700">{seg.rowCount}</td>
+                        <td className="py-1.5 pr-3 text-right text-slate-600">{seg.tombstones}</td>
+                        <td className="py-1.5 pr-3 text-right text-slate-600">{seg.vectorBytes} B</td>
+                        <td className={`py-1.5 font-semibold ${seg.crcValid ? 'text-emerald-700' : 'text-red-700'}`}>
+                          {seg.crcValid ? 'valid' : 'FAILED'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {doctorReport.issues.length > 0 ? (
+              <div className="space-y-1.5">
+                {doctorReport.issues.map((issue, i) => (
+                  <div
+                    key={`${issue.scope}-${i}`}
+                    className={`px-3 py-2 text-xs rounded-md border font-mono ${
+                      issue.severity === 'error'
+                        ? 'bg-red-50 border-red-200 text-red-800'
+                        : 'bg-amber-50 border-amber-200 text-amber-800'
+                    }`}
+                  >
+                    <span className="font-semibold uppercase mr-2">{issue.severity}</span>
+                    <span className="text-slate-600 mr-2">{issue.scope}:</span>
+                    <span className="font-sans">{issue.message}</span>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="text-xs text-emerald-700">
+                No WAL, manifest, CRC-32, or orphan segment issues detected.
+              </p>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Disk File Explorer */}
       <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
         <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-4">
           <div className="flex items-center gap-2">
             <HardDrive className="w-4 h-4 text-slate-500" />
-            <h3 className="text-sm font-semibold text-slate-900">Real Node.js Disk Inspector</h3>
+            <h3 className="text-sm font-semibold text-slate-900">Disk File Inspector</h3>
           </div>
           <span className="text-xs text-slate-500 font-mono tabular-nums">
             {diskFiles.length} file{diskFiles.length === 1 ? '' : 's'} on disk

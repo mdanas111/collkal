@@ -27,6 +27,8 @@ except ImportError:  # pragma: no cover - Windows fallback
 STORAGE_FORMAT_VERSION = 1
 PYTHON_ENGINE_FORMAT = "python-json-v1"
 DEFAULT_MUTABLE_MAX_POINTS = 10000
+SUPPORTED_INDICES = ("flat", "hnsw")
+DEFAULT_HNSW_CONFIG = {"m": 16, "efConstruction": 200, "efSearch": 48}
 SAFE_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$")
 CPP_WAL_LINE_RE = re.compile(r"^\d+\|[UD]\t")
 STOP_WORDS = {
@@ -328,13 +330,24 @@ class CollkalCollection:
         durability: str = "strict",
         next_segment_id: int = 1,
         mutable_segment_max_points: int = DEFAULT_MUTABLE_MAX_POINTS,
+        index: str = "flat",
+        hnsw: dict[str, int] | None = None,
     ) -> None:
         if not SAFE_NAME_RE.match(name) or ".." in name:
             raise CollkalError("invalidArgument", f"Unsafe collection name: {name}")
+        if index not in SUPPORTED_INDICES:
+            raise CollkalError("invalidArgument", f"Unsupported index: {index}")
         self.root = root
         self.name = name
         self.dimension = dimension
         self.metric = metric
+        self.index = index
+        raw_hnsw = hnsw or {}
+        self.hnsw_config: dict[str, int] = {
+            "m": max(2, int(raw_hnsw.get("m", DEFAULT_HNSW_CONFIG["m"]))),
+            "efConstruction": max(16, int(raw_hnsw.get("efConstruction", DEFAULT_HNSW_CONFIG["efConstruction"]))),
+            "efSearch": max(8, int(raw_hnsw.get("efSearch", DEFAULT_HNSW_CONFIG["efSearch"]))),
+        }
         self.normalize_vectors = normalize_vectors
         self.durability = durability
         self.next_segment_id = next_segment_id
@@ -356,9 +369,33 @@ class CollkalCollection:
             "segmentIds": [],
             "walEpoch": 0,
         }
+        self._hnsw: Any = None
 
         self._load_sealed()
         self._replay_wal()
+        if self.index == "hnsw":
+            self._rebuild_hnsw()
+
+    def _rebuild_hnsw(self) -> None:
+        from .hnsw import HNSWIndex
+
+        idx = HNSWIndex(
+            self.dimension,
+            metric=self.metric,
+            m=self.hnsw_config["m"],
+            ef_construction=self.hnsw_config["efConstruction"],
+            ef_search=self.hnsw_config["efSearch"],
+        )
+        for pid in sorted(self.id_index.keys()):
+            found = self._lookup_live(pid)
+            if found:
+                idx.upsert(pid, found[0])
+        self._hnsw = idx
+
+    def hnsw_stats(self) -> dict[str, Any] | None:
+        if self._hnsw is None:
+            return None
+        return self._hnsw.stats()
 
     def _seg_dir(self, seg_id: int) -> Path:
         return self.dir / "segments" / f"seg-{seg_id:06d}"
@@ -483,6 +520,8 @@ class CollkalCollection:
     def _apply_delete_mem(self, pid: str) -> None:
         self.id_index.pop(pid, None)
         self.mutable.pop(pid, None)
+        if self._hnsw is not None:
+            self._hnsw.remove(pid)
         if any(pid in seg["ids"] for seg in self.sealed):
             self.epoch_tombstones.add(pid)
 
@@ -519,6 +558,8 @@ class CollkalCollection:
             self.mutable[pid] = (vec, pay)
             self.id_index[pid] = ("mutable", 0, 0)
             self.epoch_tombstones.discard(pid)
+            if self._hnsw is not None:
+                self._hnsw.upsert(pid, vec)
 
         if self.mutable_segment_max_points > 0 and len(self.mutable) >= self.mutable_segment_max_points:
             self.seal()
@@ -568,6 +609,7 @@ class CollkalCollection:
         with_payload: bool = True,
         with_vector: bool = False,
         metadata_filter: dict[str, Any] | None = None,
+        ef: int | None = None,
     ) -> list[ScoredPoint]:
         if vector is None:
             if not text:
@@ -582,7 +624,37 @@ class CollkalCollection:
             finite = _validate_finite_vector(vector, "query vector")
             query = _normalize_vector(finite) if self.normalize_vectors else finite
 
-        hits: list[ScoredPoint] = []
+        if self._hnsw is not None:
+            has_filter = bool(metadata_filter and metadata_filter.get("conditions"))
+
+            def _pred(pid: str) -> bool:
+                found = self._lookup_live(pid)
+                return bool(found and _matches_filter(found[1], metadata_filter))
+
+            raw_hits = self._hnsw.search(
+                query,
+                k=k,
+                ef=ef,
+                predicate=_pred if has_filter else None,
+            )
+            hits: list[ScoredPoint] = []
+            for pid, dist in raw_hits:
+                found = self._lookup_live(pid)
+                if not found:
+                    continue
+                vec, pay, src = found
+                hits.append(
+                    ScoredPoint(
+                        id=pid,
+                        distance=dist,
+                        payload=pay if with_payload else None,
+                        vector=vec if with_vector else None,
+                        source=f"{src}:hnsw",
+                    )
+                )
+            return hits
+
+        hits = []
         for pid in self.id_index:
             found = self._lookup_live(pid)
             if not found:
@@ -635,7 +707,7 @@ class CollkalCollection:
             "segmentId": seg_id,
             "dimension": self.dimension,
             "rowCount": len(ids),
-            "index": "flat",
+            "index": self.index,
             "vectorsCrc32": vec_crc,
             "idsCrc32": _crc32_str(ids_text),
             "payloadsCrc32": _crc32_str(pay_text),
@@ -710,7 +782,7 @@ class CollkalCollection:
             "segmentId": new_seg_id,
             "dimension": self.dimension,
             "rowCount": len(ids),
-            "index": "flat",
+            "index": self.index,
             "vectorsCrc32": vec_crc,
             "idsCrc32": _crc32_str(ids_text),
             "payloadsCrc32": _crc32_str(pay_text),
@@ -743,6 +815,8 @@ class CollkalCollection:
         )
         for row, pid in enumerate(ids):
             self.id_index[pid] = ("sealed", new_seg_id, row)
+        if self.index == "hnsw":
+            self._rebuild_hnsw()
 
         return {
             "compacted": True,
@@ -754,17 +828,20 @@ class CollkalCollection:
         }
 
     def _persist_meta(self) -> None:
+        cfg: dict[str, Any] = {
+            "name": self.name,
+            "dimension": self.dimension,
+            "metric": self.metric,
+            "index": self.index,
+            "normalizeVectors": self.normalize_vectors,
+        }
+        if self.index == "hnsw":
+            cfg["hnsw"] = dict(self.hnsw_config)
         _write_json_atomic(
             self.meta_path,
             {
                 "formatVersion": STORAGE_FORMAT_VERSION,
-                "config": {
-                    "name": self.name,
-                    "dimension": self.dimension,
-                    "metric": self.metric,
-                    "index": "flat",
-                    "normalizeVectors": self.normalize_vectors,
-                },
+                "config": cfg,
                 "nextSegmentId": self.next_segment_id,
                 "nextRowId": 1,
             },
@@ -822,6 +899,8 @@ class CollkalDatabase:
                         durability=self.durability,
                         next_segment_id=meta.get("nextSegmentId", 1),
                         mutable_segment_max_points=self.mutable_segment_max_points,
+                        index=cfg.get("index", "flat"),
+                        hnsw=cfg.get("hnsw"),
                     )
             else:
                 _write_json_atomic(
@@ -877,6 +956,9 @@ class CollkalDatabase:
         dimension: int,
         metric: str = "cosine",
         normalize_vectors: bool = True,
+        *,
+        index: str = "flat",
+        hnsw: dict[str, int] | None = None,
     ) -> CollkalCollection:
         if self._closed:
             raise CollkalError("closed", "Database is closed")
@@ -890,6 +972,8 @@ class CollkalDatabase:
             normalize_vectors=normalize_vectors,
             durability=self.durability,
             mutable_segment_max_points=self.mutable_segment_max_points,
+            index=index,
+            hnsw=hnsw,
         )
         coll._persist_meta()
         self._collections[name] = coll

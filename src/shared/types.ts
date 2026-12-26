@@ -248,6 +248,67 @@ export interface BenchmarkResult {
   recallAtK: number;
   memoryEstimateKB: number;
   nodeVersion: string;
+  runNumber?: number;
+  timestamp?: string;
+  recordedAt?: string;
+}
+
+export interface PersistedBenchmarkRun extends BenchmarkResult {
+  runNumber: number;
+  timestamp: string;
+  recordedAt?: string;
+}
+
+export interface BenchmarkHistoryResponse {
+  nextRunNumber: number;
+  history: PersistedBenchmarkRun[];
+}
+
+export interface InferredFieldInfo {
+  name: string;
+  type: string;
+  required: boolean;
+  presentCount: number;
+  coveragePct: number;
+  observedTypes: string[];
+  hasNulls: boolean;
+  sampleValues: string[];
+}
+
+export interface SchemaInferenceReport {
+  collection: string;
+  totalPoints: number;
+  requiredRatio: number;
+  fieldCount: number;
+  fields: InferredFieldInfo[];
+}
+
+export interface WalDoctorIssue {
+  severity: 'error' | 'warning';
+  scope: string;
+  message: string;
+}
+
+export interface WalDoctorSegment {
+  segmentId: number;
+  rowCount: number;
+  vectorBytes: number;
+  crcValid: boolean;
+  tombstones: number;
+  referencedInManifest: boolean;
+}
+
+export interface WalDoctorReport {
+  collection: string;
+  healthy: boolean;
+  status: 'healthy' | 'warning' | 'error';
+  manifestGeneration: number;
+  walRecords: number;
+  walCorruptLines: number;
+  totalBytes: number;
+  segments: WalDoctorSegment[];
+  issues: WalDoctorIssue[];
+  checkedAt: string;
 }
 
 export interface LivePointInspection {

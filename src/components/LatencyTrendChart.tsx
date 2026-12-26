@@ -9,17 +9,19 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { Activity, Trash2 } from 'lucide-react';
+import { Activity, Download, Trash2 } from 'lucide-react';
 import { BenchmarkResult } from '../shared/types';
 
 export interface BenchmarkHistoryEntry extends BenchmarkResult {
   runNumber: number;
   timestamp: string;
+  recordedAt?: string;
 }
 
 interface LatencyTrendChartProps {
   history: BenchmarkHistoryEntry[];
   onClear?: () => void;
+  onExportJson?: () => void;
 }
 
 type IndexView = 'hnsw' | 'flat' | 'both';
@@ -83,7 +85,7 @@ function LatencyTooltip({
   );
 }
 
-export function LatencyTrendChart({ history, onClear }: LatencyTrendChartProps) {
+export function LatencyTrendChart({ history, onClear, onExportJson }: LatencyTrendChartProps) {
   const [view, setView] = useState<IndexView>('hnsw');
 
   const chartData = useMemo(() => {
@@ -142,6 +144,17 @@ export function LatencyTrendChart({ history, onClear }: LatencyTrendChartProps) 
               </button>
             ))}
           </div>
+          {onExportJson && history.length > 0 && (
+            <button
+              type="button"
+              onClick={onExportJson}
+              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] text-slate-600 hover:text-blue-700 dark:text-slate-300 dark:hover:text-blue-400 transition-colors"
+              aria-label="Export benchmark history as JSON"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Export JSON
+            </button>
+          )}
           {onClear && history.length > 0 && (
             <button
               type="button"

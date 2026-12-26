@@ -1,6 +1,6 @@
 import {
   BenchmarkConfig,
-  BenchmarkResult,
+  BenchmarkHistoryResponse,
   CollectionConfig,
   CollectionExportSnapshot,
   CollectionSnapshot,
@@ -10,9 +10,12 @@ import {
   HnswGraphSnapshot,
   LivePointInspection,
   MetadataFilter,
+  PersistedBenchmarkRun,
+  SchemaInferenceReport,
   SearchMode,
   SearchResponse,
   ServerComputeCapabilities,
+  WalDoctorReport,
 } from './shared/types';
 
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
@@ -154,10 +157,24 @@ export const collkalApi = {
     ),
 
   runBenchmark: (config: BenchmarkConfig) =>
-    request<BenchmarkResult>('/api/benchmark', {
+    request<PersistedBenchmarkRun>('/api/benchmark', {
       method: 'POST',
       body: JSON.stringify(config),
     }),
+
+  getBenchmarkHistory: () =>
+    request<BenchmarkHistoryResponse>('/api/benchmark/history'),
+
+  clearBenchmarkHistory: () =>
+    request<{ cleared: boolean; history: PersistedBenchmarkRun[] }>('/api/benchmark/history', {
+      method: 'DELETE',
+    }),
+
+  getCollectionSchema: (name: string) =>
+    request<SchemaInferenceReport>(`/api/collections/${encodeURIComponent(name)}/schema`),
+
+  getWalDoctor: (name: string) =>
+    request<WalDoctorReport>(`/api/collections/${encodeURIComponent(name)}/wal-doctor`),
 
   runQuickStart: () =>
     request<{ lines: string[] }>('/api/quickstart', {

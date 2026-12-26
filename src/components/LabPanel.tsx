@@ -8,9 +8,14 @@ import {
   LabVersionDiff,
   LabVersionHistory,
 } from '../api';
-import { CollectionSnapshot, DatabaseStateResponse, LivePointInspection } from '../shared/types';
+import {
+  CollectionSnapshot,
+  DatabaseStateResponse,
+  LivePointInspection,
+  SchemaInferenceReport,
+} from '../shared/types';
 
-type LabTool = 'tuner' | 'codecs' | 'anomalies' | 'planner' | 'versions';
+type LabTool = 'tuner' | 'codecs' | 'anomalies' | 'planner' | 'versions' | 'schema';
 
 interface Props {
   collection: CollectionSnapshot;
@@ -22,6 +27,7 @@ const TOOLS: Array<{ id: LabTool; label: string }> = [
   { id: 'codecs', label: 'Codecs' },
   { id: 'anomalies', label: 'Anomalies' },
   { id: 'planner', label: 'Planner' },
+  { id: 'schema', label: 'Schema' },
   { id: 'versions', label: 'Versions' },
 ];
 
@@ -43,6 +49,8 @@ export function LabPanel({ collection, onRolledBack }: Props) {
   const [planSel, setPlanSel] = useState(0.15);
   const [planData, setPlanData] = useState<LabPlanResponse | null>(null);
 
+  const [schemaData, setSchemaData] = useState<SchemaInferenceReport | null>(null);
+
   const [versions, setVersions] = useState<LabVersionHistory | null>(null);
   const [commitMsg, setCommitMsg] = useState('snapshot checkpoint');
   const [commitTag, setCommitTag] = useState('');
@@ -55,6 +63,7 @@ export function LabPanel({ collection, onRolledBack }: Props) {
     setCodecData(null);
     setAnomData(null);
     setPlanData(null);
+    setSchemaData(null);
     setDiff(null);
     setErr(null);
     void collkalApi
@@ -65,6 +74,10 @@ export function LabPanel({ collection, onRolledBack }: Props) {
         setFromRef(h.commits[1]?.versionId ?? h.commits[0]?.versionId ?? '');
       })
       .catch(() => setVersions(null));
+    void collkalApi
+      .getCollectionSchema(collection.name)
+      .then(setSchemaData)
+      .catch(() => setSchemaData(null));
   }, [collection.name]);
 
   const run = async (fn: () => Promise<void>) => {
@@ -413,6 +426,80 @@ export function LabPanel({ collection, onRolledBack }: Props) {
                     Last probe: {planData.cache.lastProbe.status.toUpperCase()} ({planData.cache.lastProbe.cacheType}, {planData.cache.lastProbe.latencyMs.toFixed(3)} ms)
                   </div>
                 )}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {tool === 'schema' && (
+        <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900">Inferred Payload Schema</h2>
+              <p className="text-xs text-slate-500">
+                Scans live metadata payloads using Collkal&apos;s Python schema inference engine.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() =>
+                void run(async () => setSchemaData(await collkalApi.getCollectionSchema(collection.name)))
+              }
+              className="px-3 py-1.5 text-xs font-medium text-white bg-blue-600 rounded-md hover:bg-blue-700 disabled:opacity-50"
+            >
+              {busy ? 'Inferring...' : 'Refresh Schema'}
+            </button>
+          </div>
+
+          {!schemaData || schemaData.fields.length === 0 ? (
+            <div className="text-xs text-slate-500 py-4">
+              {schemaData
+                ? `No payload fields detected across ${schemaData.totalPoints} live point(s).`
+                : 'Click "Refresh Schema" to infer payload field types and coverage.'}
+            </div>
+          ) : (
+            <div className="space-y-3">
+              <p className="text-xs font-mono text-slate-500">
+                {schemaData.fieldCount} field{schemaData.fieldCount === 1 ? '' : 's'} · {schemaData.totalPoints} live point{schemaData.totalPoints === 1 ? '' : 's'} · required threshold {Math.round(schemaData.requiredRatio * 100)}%
+              </p>
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs font-mono">
+                  <thead className="text-left text-slate-500 border-b border-slate-200">
+                    <tr>
+                      <th className="py-1.5 pr-3">Field</th>
+                      <th className="py-1.5 pr-3">Inferred Type</th>
+                      <th className="py-1.5 pr-3">Required</th>
+                      <th className="py-1.5 pr-3 text-right">Coverage</th>
+                      <th className="py-1.5 pr-3">Nulls</th>
+                      <th className="py-1.5">Samples</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {schemaData.fields.map((f) => (
+                      <tr key={f.name}>
+                        <td className="py-2 pr-3 font-semibold text-slate-900">{f.name}</td>
+                        <td className="py-2 pr-3 text-blue-700">
+                          {f.type}
+                          {f.observedTypes.length > 1 && (
+                            <span className="text-slate-400"> ({f.observedTypes.join('|')})</span>
+                          )}
+                        </td>
+                        <td className={`py-2 pr-3 ${f.required ? 'text-emerald-700 font-semibold' : 'text-slate-500'}`}>
+                          {f.required ? 'required' : 'optional'}
+                        </td>
+                        <td className="py-2 pr-3 text-right tabular-nums">
+                          {f.coveragePct.toFixed(1)}% ({f.presentCount}/{schemaData.totalPoints})
+                        </td>
+                        <td className="py-2 pr-3 text-slate-500">{f.hasNulls ? 'yes' : 'no'}</td>
+                        <td className="py-2 font-sans text-slate-600 truncate max-w-[260px]">
+                          {f.sampleValues.join(' · ') || '—'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
             </div>
           )}

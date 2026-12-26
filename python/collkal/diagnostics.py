@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .engine import CollkalError, _canonical_wal_crc, _verify_json_crc
+
 
 @dataclass
 class Issue:
@@ -126,20 +128,29 @@ def inspect_collection(coll_dir: Path) -> CollectionReport:
     wal_ok = 0
     wal_bad = 0
     if wal_path.exists():
-        for line in wal_path.read_text(encoding="utf-8").splitlines():
+        for line_no, line in enumerate(wal_path.read_text(encoding="utf-8").splitlines(), start=1):
             stripped = line.strip()
             if not stripped:
                 continue
             try:
                 rec = json.loads(stripped)
-                if rec.get("kind") == "corruptedTail":
+                if not isinstance(rec, dict) or rec.get("kind") == "corruptedTail":
                     wal_bad += 1
-                else:
-                    wal_ok += 1
+                    continue
+                stored_crc = rec.get("crc32")
+                if stored_crc is not None:
+                    expected_crc = int(stored_crc) & 0xFFFFFFFF
+                    if _canonical_wal_crc(rec) != expected_crc:
+                        wal_bad += 1
+                        issues.append(
+                            Issue("error", f"{coll_dir.name}/wal:{line_no}", f"WAL CRC-32 mismatch on line {line_no}")
+                        )
+                        continue
+                wal_ok += 1
             except json.JSONDecodeError:
                 wal_bad += 1
         if wal_bad > 0:
-            issues.append(Issue("warning", f"{coll_dir.name}/wal", f"Found {wal_bad} malformed WAL record(s)"))
+            issues.append(Issue("warning", f"{coll_dir.name}/wal", f"Found {wal_bad} malformed or corrupted WAL record(s)"))
 
     seg_reports: list[SegmentReport] = []
     segs_dir = coll_dir / "segments"
@@ -158,6 +169,20 @@ def inspect_collection(coll_dir: Path) -> CollectionReport:
         crc_ok = _verify_vectors_crc(vpath, expected_crc, row_count * dim)
         if not crc_ok:
             issues.append(Issue("error", f"{coll_dir.name}/seg-{seg_id:06d}", "VECTORS.bin CRC-32 verification failed"))
+        for fname, crc_key in (
+            ("IDS.json", "idsCrc32"),
+            ("PAYLOAD.json", "payloadsCrc32"),
+            ("TOMBSTONES.json", "tombstonesCrc32"),
+        ):
+            fpath = sdir / fname
+            if fpath.exists() and smeta.get(crc_key) is not None:
+                try:
+                    raw_text = fpath.read_text(encoding="utf-8")
+                    parsed = json.loads(raw_text)
+                    _verify_json_crc(raw_text, parsed, smeta.get(crc_key), f"seg-{seg_id:06d}/{fname}")
+                except (json.JSONDecodeError, CollkalError):
+                    crc_ok = False
+                    issues.append(Issue("error", f"{coll_dir.name}/seg-{seg_id:06d}/{fname}", f"{fname} CRC-32 verification failed"))
         tomb_path = sdir / "TOMBSTONES.json"
         tomb_count = len(json.loads(tomb_path.read_text(encoding="utf-8"))) if tomb_path.exists() else 0
         seg_reports.append(
