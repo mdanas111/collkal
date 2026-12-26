@@ -67,7 +67,7 @@ public:
     void put(const std::string& key, V value, std::chrono::milliseconds ttl_override = std::chrono::milliseconds(-1)) {
         const auto effective_ttl = ttl_override.count() >= 0 ? ttl_override : default_ttl_;
         const bool has_exp = effective_ttl.count() > 0;
-        const auto exp_at = has_exp ? (Clock::now() + effective_ttl) : Clock::time_point{};
+        const auto exp_at = has_exp ? (Clock::now() + effective_ttl) : Clock::time_point{}; 
 
         std::lock_guard<std::mutex> lock(mu_);
         auto it = index_.find(key);
