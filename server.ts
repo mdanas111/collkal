@@ -4,9 +4,13 @@ import http from 'node:http';
 import path from 'node:path';
 import express, { Request, Response } from 'express';
 
-const PORT = 3000;
-const HOST = process.env.COLLKAL_HOST?.trim() || '127.0.0.1';
-const DATA_ROOT = path.resolve(process.cwd(), '.collkal-data');
+const IS_PROD = process.env.NODE_ENV === 'production';
+const PORT = IS_PROD ? Number(process.env.PORT) || 3000 : 3000;
+const HOST = process.env.COLLKAL_HOST?.trim() || (IS_PROD ? '0.0.0.0' : '127.0.0.1');
+const DATA_ROOT = path.resolve(
+  process.cwd(),
+  process.env.COLLKAL_DATA_DIR?.trim() || '.collkal-data'
+);
 const PY_DIR = path.resolve(process.cwd(), 'python');
 const INTERNAL_PY_TOKEN = crypto.randomBytes(32).toString('hex');
 const API_TOKEN = process.env.COLLKAL_API_TOKEN?.trim() || '';
