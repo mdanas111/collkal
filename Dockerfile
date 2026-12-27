@@ -7,7 +7,7 @@ COPY --from=bun-bin /usr/local/bin/bun /usr/local/bin/bun
 
 RUN apt-get update \
   && apt-get install -y --no-install-recommends python3 g++ ca-certificates \
-  && rm -rf /var/lib/apt/lists/*
+  && rm -rf /var/lib/apt/lists/* 
 
 WORKDIR /app
 
