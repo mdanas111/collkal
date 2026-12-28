@@ -21,7 +21,7 @@ keywords = [
   "crash-recovery",
   "metadata-filtering",
   "semantic-search",
-]
+] 
 
 [tool.setuptools.packages.find]
 where = ["."]
