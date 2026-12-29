@@ -17,7 +17,7 @@ export interface HNSWParams {
 export const DEFAULT_HNSW_PARAMS: HNSWParams = {
   m: 16,
   efConstruction: 100,
-  efSearch: 64,
+  efSearch: 64, 
 };
 
 export type PayloadValue =
