@@ -81,7 +81,7 @@ int main() {
         for (std::size_t wave = 0; wave < 4; ++wave) {
             std::vector<collkal::Point> batch;
             for (std::size_t i = 0; i < 15; ++i) {
-                std::string id = "p";
+                std::string id = "p"; 
                 id += std::to_string(wave * 10 + i);
                 batch.push_back({id, vecs[(wave * 5 + i) % vecs.size()], {{"wave", std::to_string(wave)}}});
             }
