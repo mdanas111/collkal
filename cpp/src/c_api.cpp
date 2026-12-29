@@ -82,7 +82,7 @@ collkal_collection_t* collkal_create_collection(
         cfg.normalize_vectors = normalize_vectors != 0;
         auto coll = db->handle->create_collection(cfg);
         return new collkal_collection{std::move(coll)};
-    } catch (const std::exception& e) {
+    } catch (const std::exception& e) { 
         set_error(e.what());
         return nullptr;
     }
