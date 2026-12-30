@@ -82,7 +82,7 @@ public:
         std::size_t top_k = 10,
         std::size_t search_k = 0) const {
         if (query.size() != dimension_) {
-            throw std::invalid_argument("Query dimension mismatch");
+            throw std::invalid_argument("Query dimension mismatch"); 
         }
         if (top_k == 0 || ids_.empty() || roots_.empty()) {
             return {};
