@@ -70,9 +70,9 @@ struct SparseVector {
         }
         if (indices.size() <= k) {
             return *this;
-        }
+        } 
         std::vector<std::pair<std::uint32_t, float>> items;
-        items.reserve(indices.size());
+        items.reserve(indices.size()); 
         for (std::size_t i = 0; i < indices.size(); ++i) {
             items.emplace_back(indices[i], values[i]);
         }
