@@ -70,7 +70,7 @@ inline std::vector<std::vector<float>> decode_fvecs(const std::vector<std::uint8
     std::vector<std::vector<float>> out;
     std::size_t offset = 0;
     while (offset < bytes.size()) {
-        const std::uint32_t dim = read_u32_le(bytes, offset);
+        const std::uint32_t dim = read_u32_le(bytes, offset); 
         offset += 4;
         const std::size_t payload = static_cast<std::size_t>(dim) * 4;
         if (offset + payload > bytes.size()) {
