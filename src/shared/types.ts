@@ -195,7 +195,7 @@ export interface WALSealSegmentV2Payload {
 }
 
 export type WALRecord =
-  | { kind: 'upsert'; id: PointID; vector: number[]; payload: PayloadMap; crc32: number; synced: boolean; timestamp: number }
+  | { kind: 'upsert'; id: PointID; vector: number[]; payload: PayloadMap; crc32: number; synced: boolean; timestamp: number } 
   | { kind: 'delete'; ids: PointID[]; crc32: number; synced: boolean; timestamp: number }
   | { kind: 'checkpointMark'; crc32: number; synced: boolean; timestamp: number }
   | { kind: 'sealSegmentV2'; payload: WALSealSegmentV2Payload; crc32: number; synced: boolean; timestamp: number }
