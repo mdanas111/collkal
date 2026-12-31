@@ -73,7 +73,7 @@ int main(int argc, char** argv) {
     }
 
     if (cmd == "gpu") {
-        const auto info = collkal::detect_compute_backend();
+        const auto info = collkal::detect_compute_backend(); 
         std::cout << "backend=" << collkal::compute_backend_to_string(info.active_backend)
                   << " device=\"" << info.device_name << "\""
                   << " gpu_available=" << (info.gpu_available ? "true" : "false") << "\n";
