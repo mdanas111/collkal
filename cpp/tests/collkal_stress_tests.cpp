@@ -94,7 +94,7 @@ int main() {
         REQUIRE(pre_report.verified_segments == 4);
         REQUIRE(!collkal::diag::export_collection_json(*coll).empty());
 
-        auto compact_rep = coll->compact();
+        auto compact_rep = coll->compact(); 
         REQUIRE(compact_rep.compacted);
         REQUIRE(compact_rep.removed_segments == 4);
 
