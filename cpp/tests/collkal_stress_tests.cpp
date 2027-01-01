@@ -59,7 +59,7 @@ int main() {
         named.emplace_back(id, vecs[i]);
     }
     named.emplace_back("v0_dup", vecs[0]);
-    const auto clusters = collkal::cluster::cluster_points(named, 3, collkal::DistanceMetric::Cosine, 12, 9);
+    const auto clusters = collkal::cluster::cluster_points(named, 3, collkal::DistanceMetric::Cosine, 12, 9); 
     REQUIRE(!clusters.empty());
     const auto dups = collkal::cluster::find_near_duplicates(named, collkal::DistanceMetric::Cosine, 1e-4f);
     REQUIRE(!dups.empty());
